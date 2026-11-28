@@ -981,3 +981,7 @@ any generated artifacts.
 - Unpacked all 25 files from the verified first ZIP into isolated staging after checking available disk and the 50 GiB reserve; ZIP decompression checked member CRCs. Prepared batch `train_shard001` with 347 annotations matched to 24 videos. The remaining unmatched video is retained and needs investigation.
 - Added a 50 GiB free-space check to rolling feature extraction before processing and at each yielded sample; this does not monitor temporary checkpoints inside a single sample. The ZIP extraction performed above also had a separate preflight. There is still no complete automated download or backup lifecycle.
 - After the additional reserve-guard test, 69 regression tests passed with one skip. The two-sample real resume test happened before this last extraction-code change; its results remain evidence for that earlier code, while the new guard has a synthetic test. A full 347-sample extraction was started with `--resume` and separate logs. Do not assume it has completed or delete raw inputs. Both feature types and strict validation must succeed, and the correct backup destination must be verified, before treating the batch as complete.
+
+### 2026-11-28: Drive decision
+
+- The user deferred connecting the larger Google Drive. Retain the first source ZIP and extracted videos locally; do not use the unrelated existing 15 GiB remote as the planned backup. Continue extraction only while the reserve is respected, and do not retire raw sources until recovery and backup arrangements are verified.
