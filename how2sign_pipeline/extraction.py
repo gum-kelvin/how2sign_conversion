@@ -4,11 +4,19 @@ import hashlib
 import importlib
 import json
 import os
+import shutil
 import sys
 import time
 from types import SimpleNamespace
 
 FEATURES = {'clip': ('vit_extract_feature', 'clip-vit-large-patch14_feat_How2Sign', 'openai/clip-vit-large-patch14', 2048), 'videomae': ('mae_extract_feature', 'mae_feat_How2Sign', 'MCG-NJU/videomae-large', 1024)}
+
+
+def check_rolling_reserve(out):
+    out = Path(out)
+    if (out.parent.name == 'batches' and (out.parent.parent / 'expected.json').is_file()
+            and shutil.disk_usage(out).free < 50 * 1024**3):
+        raise RuntimeError('rolling extraction stopped: less than 50 GiB free')
 
 
 def check_array(array, width, sample):
@@ -67,6 +75,7 @@ def _extract(args):
     raw = Path(source['dataset_root']).resolve()
     if out == raw or raw in out.parents or out in raw.parents:
         raise ValueError('output-root must be separate from raw data')
+    check_rolling_reserve(out)
     assert_source_unchanged(source['samples'])
     sys.path.insert(0, str(repo))
     helpers = importlib.import_module('preprocess.SP_FT.helpers')
@@ -138,6 +147,7 @@ def _extract(args):
                 if count != len(pending):
                     raise ValueError('Extractor count differs from manifest count')
                 for array, fileid, _ in iterator():
+                    check_rolling_reserve(out)
                     if fileid not in expected or fileid in completed:
                         raise ValueError(f'Unexpected or duplicate extracted ID: {fileid}')
                     completed.add(fileid)
@@ -170,6 +180,7 @@ def dependency_versions():
 
 
 def assert_source_unchanged(samples):
+    checked_hashes = {}
     for sample in samples:
         fileid = sample['fileid']
         if not fileid or any(c in fileid for c in './\\:'):
@@ -180,6 +191,16 @@ def assert_source_unchanged(samples):
         actual = {'size': path.stat().st_size, 'mtime_ns': path.stat().st_mtime_ns}
         if sample.get('source_stat') != actual:
             raise ValueError(f'{fileid}: source video changed; prepare into a new output-root')
+        expected_hash = sample.get('source_sha256')
+        if expected_hash:
+            if path not in checked_hashes:
+                digest = hashlib.sha256()
+                with path.open('rb') as stream:
+                    for block in iter(lambda: stream.read(4 * 1024 * 1024), b''):
+                        digest.update(block)
+                checked_hashes[path] = digest.hexdigest()
+            if checked_hashes[path] != expected_hash:
+                raise ValueError(f'{fileid}: source video SHA-256 changed')
 
 
 def checked_resume_factory(module, width):

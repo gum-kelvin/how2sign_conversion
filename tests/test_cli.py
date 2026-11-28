@@ -5,6 +5,7 @@ import os
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -22,7 +23,7 @@ class ParserTests(unittest.TestCase):
         for action in parser._actions:
             if getattr(action, 'choices', None) and 'inspect' in action.choices:
                 subcommands = set(action.choices)
-        self.assertEqual(subcommands, {'inspect', 'prepare', 'extract', 'validate', 'all', 'smoke-test'})
+        self.assertEqual(subcommands, {'inspect', 'prepare', 'extract', 'validate', 'all', 'smoke-test', 'rolling'})
 
     def test_version_exits_zero(self):
         with self.assertRaises(SystemExit) as ctx:
@@ -51,6 +52,18 @@ class InspectTests(unittest.TestCase):
 
 @unittest.skipUnless(HAVE_REPO, 'requires VIPOSLT_REPO checkout')
 class RepoCommandTests(unittest.TestCase):
+    def test_all_passes_requested_split_to_prepare(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            source = build_synthetic_source(root / 'how2sign', per_split=1)
+            out = root / 'out'
+            with patch('how2sign_pipeline.extraction.extract', return_value={}), patch(
+                    'how2sign_pipeline.cli.artifacts.validate', return_value={'ok': True, 'splits': {}}):
+                code = cli.main(['all', '--repo-root', REPO, '--dataset-root', str(source),
+                                 '--output-root', str(out), '--splits', 'val'])
+            self.assertEqual(code, 0)
+            self.assertEqual(json.loads((out / 'source_manifest.json').read_text())['splits'], ['val'])
+
     def test_prepare_requested_split_only(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

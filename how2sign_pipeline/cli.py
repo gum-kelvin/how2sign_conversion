@@ -121,6 +121,21 @@ def cmd_smoke(args):
             shutil.rmtree(output, ignore_errors=True)
 
 
+def cmd_rolling(args):
+    from . import rolling
+    if args.action == 'init':
+        annotations = {split: getattr(args, split) for split in ('train', 'val', 'test')
+                       if getattr(args, split)}
+        result = rolling.initialize(args.ledger_root, args.dataset_root, annotations)
+    elif args.action == 'prepare-batch':
+        result = rolling.prepare_batch(args.ledger_root, args.batch_id, args.split,
+                                       args.video_dir, _repo(args.repo_root))
+    else:
+        result = rolling.assemble(args.ledger_root, args.output_root, _repo(args.repo_root))
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+    return EXIT_OK
+
+
 def build_parser():
     parser = argparse.ArgumentParser(prog='how2sign_pipeline', description=__doc__)
     parser.add_argument('--version', action='version', version='how2sign_pipeline 0.2.0')
@@ -185,6 +200,25 @@ def build_parser():
     p = sub.add_parser('smoke-test', help='synthetic end-to-end loader smoke (stdlib only)')
     p.add_argument('--keep', action='store_true')
     common(p, repo=True); p.set_defaults(func=cmd_smoke)
+
+    p = sub.add_parser('rolling', help='manage isolated source batches and final coverage')
+    stages = p.add_subparsers(dest='action', required=True)
+    init = stages.add_parser('init')
+    init.add_argument('--ledger-root', required=True)
+    init.add_argument('--dataset-root', required=True)
+    for split in ('train', 'val', 'test'):
+        init.add_argument('--' + split)
+    batch = stages.add_parser('prepare-batch')
+    batch.add_argument('--ledger-root', required=True)
+    batch.add_argument('--repo-root', required=True)
+    batch.add_argument('--batch-id', required=True)
+    batch.add_argument('--split', required=True, choices=('train', 'val', 'test'))
+    batch.add_argument('--video-dir', required=True)
+    final = stages.add_parser('assemble')
+    final.add_argument('--ledger-root', required=True)
+    final.add_argument('--repo-root', required=True)
+    final.add_argument('--output-root', required=True)
+    p.set_defaults(func=cmd_rolling)
 
     return parser
 
