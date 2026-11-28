@@ -51,6 +51,19 @@ class InspectTests(unittest.TestCase):
 
 @unittest.skipUnless(HAVE_REPO, 'requires VIPOSLT_REPO checkout')
 class RepoCommandTests(unittest.TestCase):
+    def test_prepare_requested_split_only(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            source = build_synthetic_source(root / 'how2sign', per_split=2)
+            out = root / 'out'
+            code = cli.main(['prepare', '--repo-root', REPO, '--dataset-root', str(source),
+                             '--output-root', str(out), '--splits', 'val', '--pilot'])
+            self.assertEqual(code, 0)
+            manifest = json.loads((out / 'source_manifest.json').read_text())
+            self.assertEqual(manifest['splits'], ['val'])
+            self.assertEqual(len(manifest['samples']), 2)
+            self.assertEqual({s['source_split'] for s in manifest['samples']}, {'val'})
+
     def test_smoke_test_end_to_end(self):
         with tempfile.TemporaryDirectory() as temp:
             out = Path(temp) / 'smoke'

@@ -35,6 +35,15 @@ class MediaResolutionTests(unittest.TestCase):
     def inspect(self, **kwargs):
         return inspect_dataset(self.root, splits=['train'], **kwargs)
 
+    def test_delimiter_uses_header_not_sentence_punctuation(self):
+        row, path = self.table(SENTENCE='one, two, three, four, five, six')
+        self.assertEqual(read_annotations(path, 'train')[0]['text'], row['SENTENCE'])
+        with path.open('w', encoding='utf8', newline='') as stream:
+            writer = csv.DictWriter(stream, fieldnames=list(row), delimiter=',')
+            writer.writeheader()
+            writer.writerow(row)
+        self.assertEqual(read_annotations(path, 'train')[0]['text'], row['SENTENCE'])
+
     def test_missing_ambiguous_and_side_only_sources_rejected(self):
         self.table()
         self.assertIn('missing', self.inspect()['errors'][0])

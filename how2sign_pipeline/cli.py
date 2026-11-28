@@ -58,7 +58,7 @@ def cmd_prepare(args):
         report = inspect_dataset(args.dataset_root, splits=args.splits.split(','),
                                  allow_sentence_clips=args.allow_sentence_clips, probe=args.probe)
     summary = artifacts.prepare(report, args.output_root, repo_root=args.repo_root,
-                                force=args.force, pilot=args.pilot)
+                                force=args.force, pilot=args.pilot, splits=args.splits.split(','))
     print(json.dumps(summary, ensure_ascii=False, indent=2, default=str))
     return EXIT_OK
 
@@ -94,7 +94,7 @@ def cmd_all(args):
     report = inspect_dataset(args.dataset_root, splits=args.splits.split(','),
                              allow_sentence_clips=args.allow_sentence_clips, probe=args.probe)
     artifacts.prepare(report, args.output_root, repo_root=args.repo_root, force=args.force,
-                      pilot=args.pilot)
+                      pilot=args.pilot, splits=args.splits.split(','))
     from .extraction import extract
     extract(_extraction_namespace(args, report['dataset_root']))
     result = artifacts.validate(args.output_root, repo_root=args.repo_root, strict=True,

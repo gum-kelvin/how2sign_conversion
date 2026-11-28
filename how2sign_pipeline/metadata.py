@@ -36,13 +36,17 @@ def read_annotations(path, split):
         raise ValueError(f'Unsupported source split {split}; use train,val,test')
     path = Path(path)
     with path.open(encoding='utf-8-sig', newline='') as stream:
-        sample = stream.read(8192)
+        # Detect the schema in the header; sentence punctuation can mislead Sniffer.
+        header = stream.readline()
         stream.seek(0)
-        try:
-            dialect = csv.Sniffer().sniff(sample, delimiters='\t,;|')
-        except csv.Error:
-            dialect = csv.excel_tab if '\t' in sample.partition('\n')[0] else csv.excel
-        reader = csv.DictReader(stream, dialect=dialect)
+        choices = []
+        for delimiter in ('\t', ',', ';', '|'):
+            columns = next(csv.reader([header], delimiter=delimiter), [])
+            if set(REQUIRED).issubset({column.strip().upper() for column in columns}):
+                choices.append(delimiter)
+        if len(choices) != 1:
+            raise ValueError(f'{path}: cannot determine a unique delimiter from required header columns')
+        reader = csv.DictReader(stream, delimiter=choices[0])
         normalized = [str(x).strip().upper() for x in (reader.fieldnames or [])]
         if len(normalized) != len(set(normalized)):
             raise ValueError(f'{path}: duplicate normalized column names')
