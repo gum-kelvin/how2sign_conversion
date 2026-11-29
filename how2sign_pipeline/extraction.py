@@ -10,6 +10,82 @@ import time
 from types import SimpleNamespace
 
 FEATURES = {'clip': ('vit_extract_feature', 'clip-vit-large-patch14_feat_How2Sign', 'openai/clip-vit-large-patch14', 2048), 'videomae': ('mae_extract_feature', 'mae_feat_How2Sign', 'MCG-NJU/videomae-large', 1024)}
+CROP_TOLERANCE_SECONDS = 0.01
+LEGACY_EXTRACTION_HASH = 'a70ae1a7ffa2dbb508aa40e067b1538ec6c98adab64a855a9c66af6485a81e27'
+
+
+def classify_crop(start, end, duration, tolerance=CROP_TOLERANCE_SECONDS):
+    """Return a decision without changing the original annotation."""
+    import math
+    if duration is None or not math.isfinite(duration) or duration <= 0:
+        return 'skipped', None, 'unknown_video_duration'
+    if not all(math.isfinite(x) for x in (start, end)) or start < 0 or end <= start:
+        return 'skipped', None, 'invalid_interval'
+    if start >= duration:
+        return 'skipped', None, 'start_at_or_beyond_video_end'
+    overrun = end - duration
+    if overrun > tolerance + 1e-9:
+        return 'skipped', None, 'end_exceeds_tolerance'
+    if overrun > 0:
+        return 'adjusted', duration, 'end_clamped_to_duration'
+    return 'unchanged', end, None
+
+
+def crop_records(samples, av):
+    """Probe each source once; return adjusted copies and an auditable decision list."""
+    durations, records, decisions = {}, [], []
+    for sample in samples:
+        path = sample['folder']
+        if path not in durations:
+            try:
+                with av.open(path) as container:
+                    durations[path] = container.duration / av.time_base if container.duration is not None else None
+            except (OSError, ValueError):
+                durations[path] = None
+        info = sample['original_info']
+        start, end = info['START_REALIGNED'], info['END_REALIGNED']
+        status, adjusted, reason = classify_crop(start, end, durations[path])
+        if status != 'unchanged':
+            decisions.append({'id': sample['fileid'], 'source_id': sample['source_id'], 'video': path,
+                              'start': start, 'original_end': end, 'duration': durations[path],
+                              'adjusted_end': adjusted, 'status': status, 'reason': reason})
+        record = dict(sample)
+        record['original_info'] = dict(info)
+        if adjusted is not None:
+            record['original_info']['END_REALIGNED'] = adjusted
+        record['_crop_status'] = status
+        records.append(record)
+    return records, decisions
+
+
+def migrate_legacy_marker(marker, config, source, feature_root, width, np):
+    """Reuse unchanged prior crops only when the exact legacy extractor is known."""
+    previous = json.loads(marker.read_text())
+    old = previous.get('config', {})
+    old_code = dict(old.get('code', {}))
+    if old_code.pop('extraction.py', None) != LEGACY_EXTRACTION_HASH:
+        return False
+    new_code = dict(config['code'])
+    new_code.pop('extraction.py', None)
+    old_other = {k: v for k, v in old.items() if k != 'code'}
+    new_other = {k: v for k, v in config.items() if k not in ('code', 'crop_policy')}
+    if old_code != new_code or old_other != new_other:
+        return False
+    old_fingerprint = hashlib.sha256(json.dumps(old, sort_keys=True).encode()).hexdigest()
+    if previous.get('fingerprint') != old_fingerprint:
+        return False
+    by_id = {s['fileid']: s for s in source}
+    for path in feature_root.glob('*/*.npy'):
+        record = by_id.get(path.stem)
+        if record is None or record['_crop_status'] != 'unchanged':
+            return False
+        check_array(np.load(path, allow_pickle=False), width, path.stem)
+    audit = marker.with_name('extraction.previous-policy.json')
+    if audit.exists() and json.loads(audit.read_text()) != previous:
+        raise ValueError('legacy marker audit already exists with different content')
+    if not audit.exists():
+        _json(audit, previous)
+    return True
 
 
 def check_rolling_reserve(out):
@@ -77,6 +153,9 @@ def _extract(args):
         raise ValueError('output-root must be separate from raw data')
     check_rolling_reserve(out)
     assert_source_unchanged(source['samples'])
+    processed, decisions = crop_records(source['samples'], av)
+    decisions_path = out / 'crop_decisions.json'
+    _json(decisions_path, {'tolerance_seconds': CROP_TOLERANCE_SECONDS, 'decisions': decisions})
     sys.path.insert(0, str(repo))
     helpers = importlib.import_module('preprocess.SP_FT.helpers')
     helpers.av = av  # Current repository decoder omits this import.
@@ -86,21 +165,21 @@ def _extract(args):
         module = importlib.import_module('preprocess.SP_FT.' + script)
         original_read = module.read_video
         def checked_read(fname, start_time=None, end_time=None):
-            frames = original_read(fname, start_time=start_time, end_time=end_time)
-            if not frames:
-                raise ValueError(f'Video decode yielded zero frames: {fname}, crop={start_time}:{end_time}')
-            return frames
+            return original_read(fname, start_time=start_time, end_time=end_time)
         # Decoder guard is installed only during each iterator's lifetime.
         config = {'model': model, 'layer': -1, 'scales': [1, 2] if feature == 'clip' else [], 'overlap': 8, 'batch_size': args.batch_size, 'versions': dependency_versions(),
+                  'crop_policy': {'end_overrun_tolerance_seconds': CROP_TOLERANCE_SECONDS, 'version': 1},
                   'source_hash': hashlib.sha256(source_path.read_bytes()).hexdigest(),
                   'code': {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in [repo/'preprocess/SP_FT'/f'{script}.py', repo/'preprocess/SP_FT/helpers.py', repo/'preprocess/SP_FT/s2wrapper.py', Path(__file__)]}}
         fingerprint = hashlib.sha256(json.dumps(config, sort_keys=True).encode()).hexdigest()
         feature_root = out / 'features' / dirname
         marker = feature_root / 'extraction.json'
         if marker.exists() and json.loads(marker.read_text())['fingerprint'] != fingerprint:
-            if not args.force:
+            migrated = args.resume and migrate_legacy_marker(marker, config, processed, feature_root, width, np)
+            if not migrated and not args.force:
                 raise ValueError(f'{feature}: incompatible extraction settings/source; use a new output-root or --force to quarantine old features')
-            feature_root.rename(feature_root.with_name(dirname + '.stale-' + str(time.time_ns())))
+            if not migrated:
+                feature_root.rename(feature_root.with_name(dirname + '.stale-' + str(time.time_ns())))
         elif feature_root.exists() and not marker.exists() and any(feature_root.rglob('*.npy')):
             raise ValueError(f'{feature_root}: untracked features; choose a fresh output-root')
         _json(marker, {'fingerprint': fingerprint, 'config': config})
@@ -108,7 +187,7 @@ def _extract(args):
         anno.mkdir(parents=True, exist_ok=True)
         for source_split in splits:
             target_split = 'dev' if source_split == 'val' else source_split
-            records = [s for s in source['samples'] if s['source_split'] == source_split]
+            records = [s for s in processed if s['source_split'] == source_split]
             if args.limit:
                 records = records[:args.limit]
             if not records:
@@ -116,6 +195,11 @@ def _extract(args):
             pending = []
             for record in records:
                 path = feature_root / target_split / (record['fileid'] + '.npy')
+                if record['_crop_status'] == 'skipped':
+                    if path.exists():
+                        raise ValueError(f'{record["fileid"]}: skipped crop has an existing feature; review it')
+                    reports.append({'id': record['fileid'], 'feature': feature, 'status': 'skipped_crop'})
+                    continue
                 if path.exists():
                     if not (args.resume or args.force):
                         raise FileExistsError(f'{path}: use --resume or --force')
@@ -152,6 +236,14 @@ def _extract(args):
                         raise ValueError(f'Unexpected or duplicate extracted ID: {fileid}')
                     completed.add(fileid)
                     array = np.asarray(array)
+                    if not array.size:
+                        reports.append({'id': fileid, 'feature': feature, 'status': 'skipped_empty_decode'})
+                        decisions.append({'id': fileid, 'feature': feature, 'status': 'skipped',
+                                          'reason': 'empty_video_decode'})
+                        _json(decisions_path, {'tolerance_seconds': CROP_TOLERANCE_SECONDS,
+                                               'decisions': decisions})
+                        _json(out/'extraction_report.json', {'samples': reports, 'fingerprint': fingerprint})
+                        continue
                     shape = check_array(array, width, fileid)
                     module.atomic_save_npy(str(target_dir / f'{fileid}.npy'), array)
                     reports.append({'id': fileid, 'feature': feature, 'shape': shape, 'status': 'extracted'})
@@ -165,7 +257,9 @@ def _extract(args):
                 module.read_video = original_read
                 module.find_resume_batch = original_resume
     _json(out/'extraction_report.json', {'samples': reports, 'plan': plan})
-    return {'samples': reports, 'plan': plan}
+    return {'samples': reports, 'plan': plan,
+            'skipped': sum(r['status'].startswith('skipped') for r in reports),
+            'decisions_path': str(decisions_path)}
 
 
 def dependency_versions():

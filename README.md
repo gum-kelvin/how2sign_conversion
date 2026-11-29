@@ -985,3 +985,26 @@ any generated artifacts.
 ### 2026-11-28: Drive decision
 
 - The user deferred connecting the larger Google Drive. Retain the first source ZIP and extracted videos locally; do not use the unrelated existing 15 GiB remote as the planned backup. Continue extraction only while the reserve is respected, and do not retire raw sources until recovery and backup arrangements are verified.
+
+### 2026-11-29: first shard restarted
+
+- The first extraction was no longer running at the next inspection; its log ended without a clear failure. It had produced 49 of 347 CLIP feature files and no completed VideoMAE set. The cause of stopping is unknown. Restarted the same batch with `--resume` in a named `tmux` session, `h2s-shard001`, using a separate append-only resume log. The source ZIP and extracted videos remain on disk; this does not start the other 82 shards. The initial detached `nohup` attempt did not remain running and produced no output.
+- Paused the restarted job after the user expressed surprise. At the check after stopping, 50 CLIP feature files existed; no extraction process was running. The reason for the previous stop remains unknown.
+- The user subsequently requested continuation. Restarted the same first-shard extraction with `--resume` in `tmux` session `h2s-shard001`; raw files remain in place. This job processes this shard only, and completion and strict validation must be checked separately.
+
+### 2026-11-29: monitoring and stop investigation
+
+- At 08:33 EAT, first-shard train extraction was running in `tmux`, with 56 of 347 CLIP files, no completed VideoMAE set and about 467 GiB disk free. The first 49 CLIP outputs on 2026-11-28 took approximately 28 minutes; sample lengths vary, so this is only a rough rate, not a reliable full-dataset runtime forecast.
+- The previous extraction log last changed at 22:27:07 EAT on 2026-11-28, without a recorded exception or termination reason. Visible journal records show an SSH disconnect at 22:25 and user systemd session shutdown at 22:32; neither proves why extraction stopped, and the latter occurred after its log stopped. The machine had not rebooted. System-wide logs and JupyterHub configuration files were not accessible to this account, so OOM, session-management or external termination cannot be conclusively ruled in or out.
+- The running JupyterHub idle-culler command shows `--timeout=86400 --cull-every=60 --max-age=0`, i.e. a 24-hour inactivity timeout at inspection. `loginctl` reports `Linger=no`. A tmux session helps survive a terminal disconnect but does not guarantee survival of a stopped user service, culling or reboot. Do not change server-wide settings without the administrator's involvement.
+
+### 2026-11-29: first shard stopped on crop boundary
+
+- At approximately 08:42 EAT, the resumed first-shard job was no longer running; 62 of 347 CLIP sample files existed and VideoMAE had not started. The extraction log reports `End time exceeds video duration` and an empty decode for `-06_nJnhORg-5-rgb_front.mp4`, crop 224.24–225.06 seconds. PyAV measured container and stream duration at approximately 225.058167 seconds: the annotated end exceeds this by approximately 0.001833 seconds. The exact frame-boundary behavior and suitable correction policy require investigation; no crop was changed and no sample was excluded. The earlier overnight stop remains separately unexplained.
+
+### 2026-11-29: crop boundary policy
+
+- Decision: tolerate end-of-video overruns up to 0.01 seconds (10 ms). Clamp only the requested end to the measured container duration and record the original and adjusted times in `crop_decisions.json`; leave the source annotations unchanged. Rationale: the observed 1.833 ms overrun was rejected by strict container-duration comparison even though the adjusted crop decodes successfully. In this case the adjusted crop decoded 19 frames. This threshold is a documented engineering compromise, not a statement that annotation alignment is exact.
+- Larger end overruns, starts at or past the video end, invalid or unknown durations and empty video decodes are recorded as skips; extraction continues to later samples. Failures unrelated to an individual invalid crop (for example model initialization or disk exhaustion) still stop the run. Final validation and assembly continue to flag missing features; skipped samples do not silently count as complete and require review.
+- The first-shard preflight found 346 unchanged crops and one 1.833 ms adjustment, with no large crop deviations. Regression tests include the tolerance boundary, large-overrun skip, empty decode followed by successful later extraction, and incomplete-final-output rejection. The suite ran 72 tests: 71 passed and one skipped.
+- Feature-cache safety: the changed extraction policy changes the cache fingerprint. A narrowly scoped migration accepts only the exact immediately preceding extractor code, identical model/settings/dependency/source identities, and previously saved feature arrays that pass shape/finite checks and whose crops need no adjustment. It preserves the original marker in `extraction.previous-policy.json`. A read-only test against the first shard found all 62 existing CLIP files eligible. Other incompatible caches remain rejected; do not manually edit fingerprints.

@@ -78,7 +78,8 @@ def cmd_extract(args):
     if dataset_root is None and source.is_file():
         dataset_root = json.loads(source.read_text(encoding='utf-8-sig')).get('dataset_root')
     result = extract(_extraction_namespace(args, dataset_root))
-    print(json.dumps({'plan': result.get('plan'), 'samples': len(result.get('samples', []))},
+    print(json.dumps({'plan': result.get('plan'), 'samples': len(result.get('samples', [])),
+                      'skipped': result.get('skipped', 0), 'decisions_path': result.get('decisions_path')},
                      ensure_ascii=False, indent=2, default=str))
     return EXIT_OK
 

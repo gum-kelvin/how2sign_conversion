@@ -7,6 +7,7 @@ import shutil
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -100,6 +101,77 @@ class SourceGuardTests(unittest.TestCase):
         Path(sample['folder']).unlink()
         with self.assertRaises(ValueError):
             extraction.assert_source_unchanged(self.report['samples'])
+
+
+class CropPolicyTests(unittest.TestCase):
+    def test_small_and_large_end_overruns(self):
+        decide = extraction.classify_crop
+        self.assertEqual(decide(9, 10, 10), ('unchanged', 10, None))
+        self.assertEqual(decide(9, 10.002, 10), ('adjusted', 10, 'end_clamped_to_duration'))
+        self.assertEqual(decide(9, 10.01, 10), ('adjusted', 10, 'end_clamped_to_duration'))
+        self.assertEqual(decide(9, 10.011, 10)[0], 'skipped')
+        self.assertEqual(decide(10, 10.005, 10)[2], 'start_at_or_beyond_video_end')
+        self.assertEqual(decide(9, 10, None)[2], 'unknown_video_duration')
+        self.assertEqual(decide(9, 9, 10)[2], 'invalid_interval')
+
+    def test_record_copy_preserves_original_times_and_marks_large_skip(self):
+        class Container:
+            duration = 10000000
+            def __enter__(self): return self
+            def __exit__(self, *args): pass
+        class AV:
+            time_base = 1000000
+            def open(self, path): return Container()
+        samples = [dict(fileid='a', source_id='A', folder='x', original_info=dict(START_REALIGNED=9., END_REALIGNED=10.002)),
+                   dict(fileid='b', source_id='B', folder='x', original_info=dict(START_REALIGNED=9., END_REALIGNED=11.))]
+        records, decisions = extraction.crop_records(samples, AV())
+        self.assertEqual(records[0]['original_info']['END_REALIGNED'], 10)
+        self.assertEqual(samples[0]['original_info']['END_REALIGNED'], 10.002)
+        self.assertEqual(records[1]['_crop_status'], 'skipped')
+        self.assertEqual([d['status'] for d in decisions], ['adjusted', 'skipped'])
+
+    @unittest.skipUnless(numpy_available() and REPO, 'requires numpy and ViPo checkout')
+    def test_large_crop_and_empty_decode_do_not_prevent_later_samples(self):
+        import numpy as np
+        import torch, av  # Preload before replacing the extractor imports.
+        from types import SimpleNamespace
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            source = build_synthetic_source(root / 'raw', splits=('train',), per_split=4)
+            report = inspect_dataset(source, splits=['train'])
+            out = root / 'output'
+            artifacts.prepare(report, out, repo_root=REPO, splits=['train'])
+            samples = report['samples']
+            def crops(records, _av):
+                result = [dict(r, _crop_status=('skipped' if i == 1 else 'unchanged'))
+                          for i, r in enumerate(records)]
+                return result, [{'id': result[1]['fileid'], 'status': 'skipped', 'reason': 'end_exceeds_tolerance'}]
+            def get_iterator(opts, split, save_mode):
+                manifest = np.load(Path(opts.anno_root) / (split + '_info.npy'), allow_pickle=True).item()
+                records = [v for k, v in manifest.items() if isinstance(k, int)]
+                def iterate():
+                    for record in records:
+                        data = [] if record['fileid'] == samples[2]['fileid'] else np.ones((1, 2048), dtype=np.float32)
+                        yield data, record['fileid'], None
+                return iterate, len(records)
+            module = SimpleNamespace(read_video=lambda *a, **k: [], find_resume_batch=lambda *a: 0,
+                                     get_iterator=get_iterator, atomic_save_npy=lambda p, a: np.save(p, a))
+            helper = SimpleNamespace()
+            def imports(name):
+                return helper if name.endswith('.helpers') else module
+            with patch.object(extraction, 'crop_records', side_effect=crops), patch.object(
+                    extraction.importlib, 'import_module', side_effect=imports):
+                result = extraction.extract(ns(repo_root=REPO, output_root=str(out), dataset_root=str(source),
+                                               features='clip', splits='train', resume=True, device='cpu'))
+            self.assertEqual(result['skipped'], 2)
+            entries = {r['id']: r['status'] for r in result['samples']}
+            self.assertEqual(entries[samples[1]['fileid']], 'skipped_crop')
+            self.assertEqual(entries[samples[2]['fileid']], 'skipped_empty_decode')
+            self.assertEqual(entries[samples[3]['fileid']], 'extracted')
+            self.assertTrue((out / 'features/clip-vit-large-patch14_feat_How2Sign/train' /
+                             (samples[3]['fileid'] + '.npy')).exists())
+            with self.assertRaisesRegex(ValueError, 'validation failed'):
+                artifacts.validate(out, repo_root=REPO, strict=True)
 
 
 class OfflineGuardTests(unittest.TestCase):
