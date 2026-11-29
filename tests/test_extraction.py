@@ -130,6 +130,22 @@ class CropPolicyTests(unittest.TestCase):
         self.assertEqual(records[1]['_crop_status'], 'skipped')
         self.assertEqual([d['status'] for d in decisions], ['adjusted', 'skipped'])
 
+    def test_adjusted_end_matches_reader_floating_point_calculation(self):
+        class Container:
+            duration = 91216125
+            def __enter__(self): return self
+            def __exit__(self, *args): pass
+        class AV:
+            time_base = 1000000
+            def open(self, path): return Container()
+        sample = dict(fileid='a', source_id='A', folder='x',
+                      original_info=dict(START_REALIGNED=86.23, END_REALIGNED=91.22))
+        records, decisions = extraction.crop_records([sample], AV())
+        decoder_duration = 91216125 * (1 / 1000000)
+        self.assertEqual(records[0]['original_info']['END_REALIGNED'], decoder_duration)
+        self.assertEqual(decisions[0]['status'], 'adjusted')
+        self.assertLess(decoder_duration, 91216125 / 1000000)
+
     @unittest.skipUnless(numpy_available() and REPO, 'requires numpy and ViPo checkout')
     def test_large_crop_and_empty_decode_do_not_prevent_later_samples(self):
         import numpy as np

@@ -1,0 +1,33 @@
+import importlib.util
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+SCRIPTS = Path(__file__).resolve().parents[1] / 'scripts'
+sys.path.insert(0, str(SCRIPTS))
+spec = importlib.util.spec_from_file_location('supervise_run', SCRIPTS / 'supervise_run.py')
+supervisor = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(supervisor)
+
+
+class SupervisorTests(unittest.TestCase):
+    def test_retry_only_transient_or_unexpected_interruptions(self):
+        self.assertTrue(supervisor.retryable({'stage': 'extracting'}))
+        self.assertTrue(supervisor.retryable({'stage': 'stopped', 'error': 'curl exit status 28.'}))
+        self.assertFalse(supervisor.retryable({'stage': 'stopped', 'error': 'checksum mismatch'}))
+        self.assertFalse(supervisor.retryable({'stage': 'stopped', 'error': 'disk full'}))
+        self.assertFalse(supervisor.retryable({'stage': 'range_finished'}))
+
+    def test_lock_guard(self):
+        import fcntl
+        with tempfile.TemporaryDirectory() as root, patch.object(supervisor, 'ROOT', Path(root)):
+            self.assertFalse(supervisor.lock_held('worker.lock'))
+            with (Path(root) / 'worker.lock').open('a+') as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                self.assertTrue(supervisor.lock_held('worker.lock'))
+
+
+if __name__ == '__main__':
+    unittest.main()

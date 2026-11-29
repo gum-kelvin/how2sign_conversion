@@ -102,3 +102,16 @@ class RollingTests(unittest.TestCase):
                 check_rolling_reserve(batch)
             usage.return_value.free = 51 * 1024**3
             check_rolling_reserve(batch)
+
+    def test_only_audited_rounding_versions_are_compatible(self):
+        batch = self.root if hasattr(self, 'root') else Path(self.temp.name)
+        (batch / 'crop_decisions.json').write_text('{"decisions": []}')
+        old = {'code': {'extraction.py': rolling._ROUNDING_BUG_HASH},
+               'crop_policy': {'end_overrun_tolerance_seconds': 0.01, 'version': 1}, 'model': 'model'}
+        new = {'code': {'extraction.py': rolling._ROUNDING_FIX_HASH},
+               'crop_policy': {'end_overrun_tolerance_seconds': 0.01, 'version': 1}, 'model': 'model'}
+        self.assertEqual(rolling.compatible_config(old, batch, {'samples': []}, 'x'),
+                         rolling.compatible_config(new, batch, {'samples': []}, 'x'))
+        new['code']['extraction.py'] = 'unknown'
+        self.assertNotEqual(rolling.compatible_config(old, batch, {'samples': []}, 'x'),
+                            rolling.compatible_config(new, batch, {'samples': []}, 'x'))

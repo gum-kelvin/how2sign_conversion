@@ -12,6 +12,7 @@ from types import SimpleNamespace
 FEATURES = {'clip': ('vit_extract_feature', 'clip-vit-large-patch14_feat_How2Sign', 'openai/clip-vit-large-patch14', 2048), 'videomae': ('mae_extract_feature', 'mae_feat_How2Sign', 'MCG-NJU/videomae-large', 1024)}
 CROP_TOLERANCE_SECONDS = 0.01
 LEGACY_EXTRACTION_HASH = 'a70ae1a7ffa2dbb508aa40e067b1538ec6c98adab64a855a9c66af6485a81e27'
+ROUNDING_BUG_EXTRACTION_HASH = 'b93de7c5afb2729f79dbf165ce18cebf7ee79a53d4a59a05ab830e2351cc8b3b'
 
 
 def classify_crop(start, end, duration, tolerance=CROP_TOLERANCE_SECONDS):
@@ -39,7 +40,9 @@ def crop_records(samples, av):
         if path not in durations:
             try:
                 with av.open(path) as container:
-                    durations[path] = container.duration / av.time_base if container.duration is not None else None
+                    # Match the actual reader's multiplication exactly. Division
+                    # can round one ULP above it and trigger a false overrun.
+                    durations[path] = container.duration * (1 / av.time_base) if container.duration is not None else None
             except (OSError, ValueError):
                 durations[path] = None
         info = sample['original_info']
@@ -58,17 +61,52 @@ def crop_records(samples, av):
     return records, decisions
 
 
-def migrate_legacy_marker(marker, config, source, feature_root, width, np):
+def equivalent_old_crop(record, av):
+    """Prove a previously successful boundary crop selected the same frames."""
+    if record['_crop_status'] == 'unchanged':
+        return True
+    if record['_crop_status'] != 'adjusted':
+        return False
+    path = record['folder']
+    try:
+        with av.open(path) as container:
+            ticks = container.duration
+            if ticks is None:
+                return False
+            old_end = ticks / av.time_base
+            new_end = ticks * (1 / av.time_base)
+            # The old reader would have rejected an end above its own duration.
+            if old_end > new_end:
+                return False
+            if old_end == new_end:
+                return True
+            stream = container.streams.video[0]
+            container.seek(int(max(0, old_end - 1) / stream.time_base), stream=stream)
+            for frame in container.decode(stream):
+                if frame.time is None:
+                    return False
+                if old_end < frame.time <= new_end:
+                    return False
+                if frame.time > new_end:
+                    break
+            return True
+    except (OSError, ValueError, TypeError):
+        return False
+
+
+def migrate_legacy_marker(marker, config, source, feature_root, width, np, av=None):
     """Reuse unchanged prior crops only when the exact legacy extractor is known."""
     previous = json.loads(marker.read_text())
     old = previous.get('config', {})
     old_code = dict(old.get('code', {}))
-    if old_code.pop('extraction.py', None) != LEGACY_EXTRACTION_HASH:
+    previous_code = old_code.pop('extraction.py', None)
+    if previous_code not in (LEGACY_EXTRACTION_HASH, ROUNDING_BUG_EXTRACTION_HASH):
         return False
     new_code = dict(config['code'])
     new_code.pop('extraction.py', None)
     old_other = {k: v for k, v in old.items() if k != 'code'}
-    new_other = {k: v for k, v in config.items() if k not in ('code', 'crop_policy')}
+    new_other = {k: v for k, v in config.items() if k != 'code' and
+                 (previous_code != LEGACY_EXTRACTION_HASH or k != 'crop_policy')}
     if old_code != new_code or old_other != new_other:
         return False
     old_fingerprint = hashlib.sha256(json.dumps(old, sort_keys=True).encode()).hexdigest()
@@ -77,10 +115,14 @@ def migrate_legacy_marker(marker, config, source, feature_root, width, np):
     by_id = {s['fileid']: s for s in source}
     for path in feature_root.glob('*/*.npy'):
         record = by_id.get(path.stem)
-        if record is None or record['_crop_status'] != 'unchanged':
+        if record is None:
+            return False
+        if previous_code == LEGACY_EXTRACTION_HASH and record['_crop_status'] != 'unchanged':
+            return False
+        if previous_code == ROUNDING_BUG_EXTRACTION_HASH and (av is None or not equivalent_old_crop(record, av)):
             return False
         check_array(np.load(path, allow_pickle=False), width, path.stem)
-    audit = marker.with_name('extraction.previous-policy.json')
+    audit = marker.with_name('extraction.previous-' + old_fingerprint + '.json')
     if audit.exists() and json.loads(audit.read_text()) != previous:
         raise ValueError('legacy marker audit already exists with different content')
     if not audit.exists():
@@ -175,7 +217,7 @@ def _extract(args):
         feature_root = out / 'features' / dirname
         marker = feature_root / 'extraction.json'
         if marker.exists() and json.loads(marker.read_text())['fingerprint'] != fingerprint:
-            migrated = args.resume and migrate_legacy_marker(marker, config, processed, feature_root, width, np)
+            migrated = args.resume and migrate_legacy_marker(marker, config, processed, feature_root, width, np, av)
             if not migrated and not args.force:
                 raise ValueError(f'{feature}: incompatible extraction settings/source; use a new output-root or --force to quarantine old features')
             if not migrated:

@@ -141,7 +141,9 @@ def main():
                         continue
                     if not (batch / 'reports/validation_report.json').is_file():
                         continue
-                elif not result.is_file():
+                elif not result.is_file() or json.loads(result.read_text()).get('validation') != 'passed':
+                    # A needs-review result can be under active repair; do not
+                    # inspect or clean it until the runner marks it passed.
                     continue
                 try:
                     if runner.check_batch(batch)['validation'] == 'passed':

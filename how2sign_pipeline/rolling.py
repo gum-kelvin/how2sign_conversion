@@ -8,6 +8,10 @@ import shutil
 from . import artifacts
 from .metadata import read_annotations
 
+# Only these two specifically audited extractor revisions share this policy.
+_ROUNDING_BUG_HASH = 'b93de7c5afb2729f79dbf165ce18cebf7ee79a53d4a59a05ab830e2351cc8b3b'
+_ROUNDING_FIX_HASH = '51b25506d328faca2d510dd0616359245f14d7d7df320aefb47b82a487d820e1'
+
 
 def _read(path):
     return json.loads(Path(path).read_text(encoding='utf-8'))
@@ -27,6 +31,46 @@ def _sha256(path):
         for block in iter(lambda: stream.read(4 * 1024 * 1024), b''):
             h.update(block)
     return h.hexdigest()
+
+
+def compatible_config(config, batch, source, dirname):
+    """Normalize only audited one-ULP revisions, proving old boundary crops."""
+    config = json.loads(json.dumps(config))
+    config.pop('source_hash', None)
+    code = config.get('code', {})
+    revision = code.get('extraction.py')
+    if revision not in (_ROUNDING_BUG_HASH, _ROUNDING_FIX_HASH):
+        return config
+    if config.get('crop_policy') != {'end_overrun_tolerance_seconds': 0.01, 'version': 1}:
+        return config
+    if revision == _ROUNDING_BUG_HASH:
+        decisions = _read(batch / 'crop_decisions.json')['decisions']
+        records = {r['fileid']: r for r in source['samples']}
+        for decision in decisions:
+            if decision.get('status') != 'adjusted':
+                continue
+            record = records.get(decision['id'])
+            if record is None:
+                raise ValueError('crop decision refers to unknown sample')
+            mode = artifacts.SPLIT_TO_MODE[record['source_split']]
+            if not (batch / 'features' / dirname / mode / (record['fileid'] + '.npy')).is_file():
+                continue
+            old_end = decision['duration']
+            new_end = round(old_end * 1000000) * (1 / 1000000)
+            if old_end == new_end:
+                continue
+            if old_end > new_end:
+                raise ValueError(f'{record["fileid"]}: old boundary would have been rejected; review feature')
+            try:
+                import av
+                from .extraction import equivalent_old_crop
+                checked = dict(record, _crop_status='adjusted')
+                if not equivalent_old_crop(checked, av):
+                    raise ValueError(f'{record["fileid"]}: old and new boundary frames differ or source is unavailable')
+            except ImportError as exc:
+                raise ValueError('PyAV is required to audit previous boundary crops') from exc
+    code['extraction.py'] = 'audited-rounding-compatible-v1'
+    return config
 
 
 def initialize(ledger_dir, dataset_root, annotations):
@@ -117,7 +161,7 @@ def assemble(ledger_dir, output_root, repo_root, *, required_splits=('train', 'v
             fingerprint = hashlib.sha256(json.dumps(config, sort_keys=True).encode()).hexdigest()
             if marker.get('fingerprint') != fingerprint:
                 raise ValueError(f'{batch}: {name} marker fingerprint is invalid')
-            config.pop('source_hash', None)
+            config = compatible_config(config, batch, source, dirname)
             if name in configurations and configurations[name] != config:
                 raise ValueError(f'incompatible {name} settings across batches')
             configurations[name] = config
