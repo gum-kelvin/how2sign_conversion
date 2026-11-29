@@ -3,6 +3,7 @@
 This does not replace an OS service and does not send email or messages.
 """
 import fcntl
+from email.message import EmailMessage
 import json
 import os
 from pathlib import Path
@@ -41,6 +42,18 @@ def alert(kind, detail):
         stream.flush()
         os.fsync(stream.fileno())
     print(json.dumps(event), flush=True)
+    recipient = os.environ.get('H2S_ALERT_EMAIL')
+    if recipient:
+        message = EmailMessage()
+        message['To'] = recipient
+        message['Subject'] = f'How2Sign conversion alert: {kind}'
+        message.set_content(f"Time (UTC): {event['time_utc']}\n{detail}\n")
+        try:
+            subprocess.run(['/usr/sbin/sendmail', '-t'], input=message.as_bytes(),
+                           stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                           timeout=10, check=True)
+        except (OSError, subprocess.SubprocessError) as exc:
+            print(f'Could not submit email alert: {exc}', flush=True)
 
 
 def active(session):

@@ -28,6 +28,21 @@ class SupervisorTests(unittest.TestCase):
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 self.assertTrue(supervisor.lock_held('worker.lock'))
 
+    def test_email_alert_is_submitted_and_local_alert_retained(self):
+        with tempfile.TemporaryDirectory() as root, patch.object(supervisor, 'ROOT', Path(root)), \
+             patch.dict('os.environ', {'H2S_ALERT_EMAIL': 'test@example.org'}), \
+             patch.object(supervisor.subprocess, 'run') as send:
+            supervisor.alert('runner', 'worker stopped')
+            self.assertIn('worker stopped', (Path(root) / 'supervisor-alerts.jsonl').read_text())
+            self.assertIn(b'To: test@example.org', send.call_args.kwargs['input'])
+
+    def test_email_submission_failure_does_not_stop_supervision(self):
+        with tempfile.TemporaryDirectory() as root, patch.object(supervisor, 'ROOT', Path(root)), \
+             patch.dict('os.environ', {'H2S_ALERT_EMAIL': 'test@example.org'}), \
+             patch.object(supervisor.subprocess, 'run', side_effect=OSError('mail unavailable')):
+            supervisor.alert('runner', 'worker stopped')
+            self.assertTrue((Path(root) / 'supervisor-alerts.jsonl').is_file())
+
 
 if __name__ == '__main__':
     unittest.main()
