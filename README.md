@@ -1013,3 +1013,8 @@ any generated artifacts.
 
 - Published the configurable ViPo-SLT feature loader and the diagnostic benchmark as commit `8a7945ceb0cd8426554a669e84d24fdf70269675` in [serverViPo-SLT](https://github.com/gum-kelvin/serverViPo-SLT). Five loader integration guard tests passed, as did a short two-worker loader check using existing validation features. This does not establish a training speedup. An initial isolated-checkout benchmark failed because its How2Sign manifest link was absent; after linking the existing manifest in that temporary checkout, the check passed. The temporary link and data were not committed.
 - First train-shard status at 08:56 EAT: extraction running, 66 of 347 CLIP features complete; VideoMAE has not yet started. The 10 ms policy allowed the prior boundary sample to be extracted. All raw files remain in place.
+
+### 2026-11-29: first train shard validated
+
+- At 15:09 EAT the first shard's extraction had completed: 347 CLIP arrays and 347 VideoMAE arrays; the extraction report recorded zero skips. Strict validation subsequently returned `ok: true`, zero errors, and 347 train records. One end time was clamped by 1.833 ms under the documented 10 ms policy. The archive's unmatched 25th video still needs investigation; this batch milestone does not establish full-dataset coverage or training readiness.
+- About 465 GiB remained free on the server. No raw files were deleted. Only the first of 83 train archives has been processed; the other archives do not start automatically. The user is arranging a separate larger Google Drive connection; its capacity, upload, and restore have not yet been verified on the server.
