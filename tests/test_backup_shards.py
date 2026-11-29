@@ -87,3 +87,15 @@ class BackupTests(unittest.TestCase):
         self.assertFalse((self.raw / 'a.mp4').exists())
         self.assertTrue((self.raw / 'b.mp4').exists())
         self.assertEqual(result['retained_unmatched_video_paths'], [str(self.raw / 'b.mp4')])
+
+    def test_raw_directory_symlink_rejected(self):
+        moved = self.root / 'actual'
+        self.raw.rename(moved)
+        self.raw.symlink_to(moved, target_is_directory=True)
+        size = self.archive.stat().st_size
+        with patch.object(backup.runner, 'check_batch', return_value={'validation': 'passed'}), patch.object(
+                backup.subprocess, 'run'), patch.object(backup, 'remote_sha256', return_value=(self.sha, size)):
+            with self.assertRaisesRegex(ValueError, 'symlink'):
+                backup.clean_shard(1, self.expected)
+        self.assertTrue((moved / 'a.mp4').exists())
+        self.assertTrue(self.archive.exists())

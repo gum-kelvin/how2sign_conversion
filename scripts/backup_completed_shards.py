@@ -85,6 +85,8 @@ def clean_shard(number, expected):
     cert['verified_utc'] = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
     record(certificate_path, cert)
     # Exact validated member names only. No recursive removal, globs, or symlinks.
+    if raw.is_symlink() or raw.parent.is_symlink():
+        raise ValueError('raw directory is a symlink; refusing deletion')
     source = json.loads(manifest_path.read_text())
     matched = {sample['source_video'] for sample in source['samples']}
     retained = []
