@@ -1018,3 +1018,8 @@ any generated artifacts.
 
 - At 15:09 EAT the first shard's extraction had completed: 347 CLIP arrays and 347 VideoMAE arrays; the extraction report recorded zero skips. Strict validation subsequently returned `ok: true`, zero errors, and 347 train records. One end time was clamped by 1.833 ms under the documented 10 ms policy. The archive's unmatched 25th video still needs investigation; this batch milestone does not establish full-dataset coverage or training readiness.
 - About 465 GiB remained free on the server. No raw files were deleted. Only the first of 83 train archives has been processed; the other archives do not start automatically. The user is arranging a separate larger Google Drive connection; its capacity, upload, and restore have not yet been verified on the server.
+
+### 2026-11-29: larger Drive connected
+
+- At 15:29 EAT, `rclone about researchdrive:` succeeded and reported 400 GiB total, 386.019 GiB free. Authentication and quota access were verified; a test upload and restore remain outstanding. The connection uses rclone's shared client ID, for which rclone displays a retirement warning. The existing `gdrive:` remote was retained; the unused `drive400gb:` configuration was removed at the user's request without deleting Drive files.
+- No train extraction was running at the check. The completed and strictly validated first archive covers 347 train annotations; the remaining 82 archives had not started. The Drive connection does not automatically launch or back up the run.
