@@ -1,6 +1,6 @@
 """Bounded local recovery and progress reporting for the How2Sign train run.
 
-This does not replace an OS service and does not send email or messages.
+This does not replace an OS service; email submission is optional.
 """
 import fcntl
 from email.message import EmailMessage
@@ -89,6 +89,21 @@ def launch(session, script, log, args=()):
     subprocess.run(['tmux', 'new-session', '-d', '-s', session, '-c', str(runner.CONVERTER), command], check=True)
 
 
+def last_extraction_activity(shard):
+    """Observe both log output and newly written feature files."""
+    paths = [ROOT / f'train-shard{shard:03d}-extract.log']
+    batch = runner.LEDGER / 'batches' / f'train_shard{shard:03d}'
+    for _, dirname, _, _ in runner.artifacts.FEATURES:
+        paths.extend((batch / 'features' / dirname / 'train').glob('*.npy'))
+    times = []
+    for path in paths:
+        try:
+            times.append(path.stat().st_mtime)
+        except FileNotFoundError:
+            pass
+    return max(times, default=None)
+
+
 def snapshot(run_status):
     completed = []
     for path in sorted(ROOT.glob('train-shard*-result.json')):
@@ -131,11 +146,11 @@ def main():
             write_json(ROOT / 'progress-summary.json', data)
             if data['runner_active'] and run_status.get('stage') == 'extracting':
                 shard = run_status.get('shard')
-                log_path = ROOT / f'train-shard{shard:03d}-extract.log' if isinstance(shard, int) else None
-                if log_path and log_path.exists() and now - log_path.stat().st_mtime > 900:
+                last_activity = last_extraction_activity(shard) if isinstance(shard, int) else None
+                if last_activity is not None and now - last_activity > 900:
                     key = 'runner:stalled'
                     if now - state['last_alert'].get(key, 0) >= WINDOW:
-                        alert('runner', f'No extraction log update for 15 minutes on shard {shard}; inspect before intervening')
+                        alert('runner', f'No extraction log or feature file update for 15 minutes on shard {shard}; inspect before intervening')
                         state['last_alert'][key] = now
             for role, session, script, log, args in (
                 ('runner', 'h2s-train-runner', 'run_train_shards.py', 'train-runner.log', ('--start', '2', '--end', '83')),
