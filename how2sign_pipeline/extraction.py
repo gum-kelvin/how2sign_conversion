@@ -1,5 +1,8 @@
 """Bounded orchestration of the repository's existing CLIP and VideoMAE readers."""
 from pathlib import Path
+from concurrent.futures import ThreadPoolExecutor
+from collections import deque
+import math
 import hashlib
 import importlib
 import json
@@ -12,6 +15,7 @@ from types import SimpleNamespace
 FEATURES = {'clip': ('vit_extract_feature', 'clip-vit-large-patch14_feat_How2Sign', 'openai/clip-vit-large-patch14', 2048), 'videomae': ('mae_extract_feature', 'mae_feat_How2Sign', 'MCG-NJU/videomae-large', 1024)}
 CROP_TOLERANCE_SECONDS = 0.01
 LEGACY_EXTRACTION_HASH = 'a70ae1a7ffa2dbb508aa40e067b1538ec6c98adab64a855a9c66af6485a81e27'
+SERIAL_EXTRACTION_HASH = '51b25506d328faca2d510dd0616359245f14d7d7df320aefb47b82a487d820e1'
 ROUNDING_BUG_EXTRACTION_HASH = 'b93de7c5afb2729f79dbf165ce18cebf7ee79a53d4a59a05ab830e2351cc8b3b'
 
 
@@ -100,7 +104,7 @@ def migrate_legacy_marker(marker, config, source, feature_root, width, np, av=No
     old = previous.get('config', {})
     old_code = dict(old.get('code', {}))
     previous_code = old_code.pop('extraction.py', None)
-    if previous_code not in (LEGACY_EXTRACTION_HASH, ROUNDING_BUG_EXTRACTION_HASH):
+    if previous_code not in (LEGACY_EXTRACTION_HASH, ROUNDING_BUG_EXTRACTION_HASH, SERIAL_EXTRACTION_HASH):
         return False
     new_code = dict(config['code'])
     new_code.pop('extraction.py', None)
@@ -128,6 +132,78 @@ def migrate_legacy_marker(marker, config, source, feature_root, width, np, av=No
     if not audit.exists():
         _json(audit, previous)
     return True
+
+
+
+class OrderedDecodePrefetch:
+    """Prepare upcoming samples in order, bounded by estimated decoded memory."""
+    def __init__(self, records, read_video, av, workers=8, budget=4 * 1024**3):
+        self.records, self.read_video, self.av = records, read_video, av
+        self.workers, self.budget = workers, budget
+        self.executor = ThreadPoolExecutor(max_workers=workers, thread_name_prefix='h2s-decode')
+        self.next_schedule = 0
+        self.next_consume = 0
+        self.queued_bytes = 0
+        self.queue = deque()
+        self.video_info = {}
+        self._fill()
+
+    def _cost(self, record):
+        path = record['folder']
+        if path not in self.video_info:
+            try:
+                with self.av.open(path) as container:
+                    stream = container.streams.video[0]
+                    fps = float(stream.average_rate) if stream.average_rate else 60.0
+                    self.video_info[path] = (stream.width, stream.height, fps)
+            except (OSError, ValueError, TypeError, AttributeError, IndexError):
+                return self.budget + 1
+        width, height, fps = self.video_info[path]
+        info = record['original_info']
+        seconds = info['END_REALIGNED'] - info['START_REALIGNED']
+        return max(1, int(width * height * 4 * (math.ceil(seconds * fps) + 2) * 1.5))
+
+    def _fill(self):
+        while self.next_schedule < len(self.records) and len(self.queue) < self.workers:
+            record = self.records[self.next_schedule]
+            size = self._cost(record)
+            # Very large individual videos are decoded synchronously and never
+            # overlap with queued work. Estimates bound prefetch, not all RAM.
+            if size > self.budget:
+                break
+            if self.queued_bytes + size > self.budget:
+                break
+            info = record['original_info']
+            key = (record['folder'], info['START_REALIGNED'], info['END_REALIGNED'])
+            future = self.executor.submit(self.read_video, key[0], start_time=key[1], end_time=key[2])
+            self.queue.append((key, size, future))
+            self.queued_bytes += size
+            self.next_schedule += 1
+
+    def read(self, fname, start_time=None, end_time=None):
+        key = (fname, start_time, end_time)
+        record = self.records[self.next_consume]
+        info = record['original_info']
+        expected = (record['folder'], info['START_REALIGNED'], info['END_REALIGNED'])
+        if key != expected:
+            raise ValueError('prefetch source order differs from extraction manifest')
+        if self.queue:
+            queued_key, size, future = self.queue.popleft()
+            if queued_key != key:
+                raise ValueError('prefetch queue does not match current sample')
+            frames = future.result()
+            self.queued_bytes -= size
+        else:
+            if self.next_schedule != self.next_consume:
+                raise ValueError('prefetch queue is out of sync')
+            frames = self.read_video(fname, start_time=start_time, end_time=end_time)
+            self.next_schedule += 1
+        self.next_consume += 1
+        self._fill()
+        return frames
+
+    def close(self):
+        self.executor.shutdown(wait=True, cancel_futures=True)
 
 
 def check_rolling_reserve(out):
@@ -263,8 +339,9 @@ def _extract(args):
                 model_name=model, batch_size=args.batch_size, cache_dir=cache, nth_layer=-1, overlap_size=8, s2_mode='s2wrapping', scales=[1,2])
             target_dir = feature_root / target_split
             target_dir.mkdir(parents=True, exist_ok=True)
+            prefetch = OrderedDecodePrefetch(pending, original_read, av)
             original_resume = module.find_resume_batch
-            module.read_video = checked_read
+            module.read_video = prefetch.read
             module.find_resume_batch = checked_resume_factory(module, width)
             expected = {r['fileid'] for r in pending}
             completed = set()
@@ -296,6 +373,7 @@ def _extract(args):
                 _json(out/'extraction_report.json', {'samples': reports, 'error': str(exc), 'feature': feature, 'split': source_split})
                 raise RuntimeError(f'{feature}/{source_split}: {exc}. Models must already be cached; extraction is offline.') from exc
             finally:
+                prefetch.close()
                 module.read_video = original_read
                 module.find_resume_batch = original_resume
     _json(out/'extraction_report.json', {'samples': reports, 'plan': plan})

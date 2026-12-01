@@ -11,6 +11,7 @@ from .metadata import read_annotations
 # Only these two specifically audited extractor revisions share this policy.
 _ROUNDING_BUG_HASH = 'b93de7c5afb2729f79dbf165ce18cebf7ee79a53d4a59a05ab830e2351cc8b3b'
 _ROUNDING_FIX_HASH = '51b25506d328faca2d510dd0616359245f14d7d7df320aefb47b82a487d820e1'
+_PREFETCH_HASH = '01fb55535d593ab489aa42f59321f714446a3a16f40bd58f9f85d603f357fe27'
 
 
 def _read(path):
@@ -39,7 +40,7 @@ def compatible_config(config, batch, source, dirname):
     config.pop('source_hash', None)
     code = config.get('code', {})
     revision = code.get('extraction.py')
-    if revision not in (_ROUNDING_BUG_HASH, _ROUNDING_FIX_HASH):
+    if revision not in (_ROUNDING_BUG_HASH, _ROUNDING_FIX_HASH, _PREFETCH_HASH):
         return config
     if config.get('crop_policy') != {'end_overrun_tolerance_seconds': 0.01, 'version': 1}:
         return config
