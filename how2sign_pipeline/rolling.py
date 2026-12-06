@@ -5,7 +5,8 @@ import json
 import os
 import shutil
 
-from . import artifacts
+from . import artifacts, exclusions
+from .extraction import CROP_POLICY_V1, CROP_POLICY_VERSION, crop_policy
 from .metadata import read_annotations
 
 # Only these two specifically audited extractor revisions share this policy.
@@ -35,15 +36,23 @@ def _sha256(path):
 
 
 def compatible_config(config, batch, source, dirname):
-    """Normalize only audited one-ULP revisions, proving old boundary crops."""
+    """Normalize audited crop policies, proving old boundary crops when needed."""
     config = json.loads(json.dumps(config))
     config.pop('source_hash', None)
     code = config.get('code', {})
     revision = code.get('extraction.py')
-    if revision not in (_ROUNDING_BUG_HASH, _ROUNDING_FIX_HASH, _PREFETCH_HASH):
+    policy = config.get('crop_policy')
+    if policy is None:
         return config
-    if config.get('crop_policy') != {'end_overrun_tolerance_seconds': 0.01, 'version': 1}:
-        return config
+    if policy == CROP_POLICY_V1:
+        if revision not in (_ROUNDING_BUG_HASH, _ROUNDING_FIX_HASH, _PREFETCH_HASH):
+            return config
+        decisions = _read(batch / 'crop_decisions.json')['decisions']
+        if any(d.get('status') == 'skipped' for d in decisions):
+            raise ValueError(f'{batch}: crop policy v1 has unresolved skips; migrate and resolve them before assembly')
+        policy = crop_policy(False)
+    elif not (isinstance(policy, dict) and policy.get('version') == CROP_POLICY_VERSION):
+        raise ValueError(f'{batch}: unknown crop policy {policy!r}')
     if revision == _ROUNDING_BUG_HASH:
         decisions = _read(batch / 'crop_decisions.json')['decisions']
         records = {r['fileid']: r for r in source['samples']}
@@ -70,7 +79,11 @@ def compatible_config(config, batch, source, dirname):
                     raise ValueError(f'{record["fileid"]}: old and new boundary frames differ or source is unavailable')
             except ImportError as exc:
                 raise ValueError('PyAV is required to audit previous boundary crops') from exc
-    code['extraction.py'] = 'audited-rounding-compatible-v1'
+    # The marker fingerprint has already been validated against this batch's
+    # own config. Cross-batch comparison is about model/settings, not the exact
+    # extractor revision, so record that the policy was audited.
+    config['crop_policy'] = {k: v for k, v in policy.items() if k != 'original_timing_fallback'}
+    code['extraction.py'] = f'audited-crop-policy-v{CROP_POLICY_VERSION}'
     return config
 
 
@@ -148,12 +161,24 @@ def assemble(ledger_dir, output_root, repo_root, *, required_splits=('train', 'v
     missing_splits = set(required_splits) - {r['source_split'] for r in expected['samples']}
     if missing_splits:
         raise ValueError(f'expected ledger lacks required splits: {sorted(missing_splits)}')
-    found, features, configurations = {}, [], {}
+    found, features, configurations, excluded_all = {}, [], {}, set()
     batches = sorted((ledger / 'batches').glob('*/source_manifest.json'))
     for manifest_path in batches:
         batch = manifest_path.parent
         source = _read(manifest_path)
-        artifacts.validate(batch, repo_root=repo_root, strict=True, require_features=True)
+        expected_ids = {r['fileid'] for r in source['samples']}
+        excluded = exclusions.load(batch, expected_ids)
+        excluded_all |= set(excluded)
+        report = artifacts.validate(batch, repo_root=repo_root, strict=True, require_features=True)
+        if not report['ok']:
+            for name, dirname, _, _ in artifacts.FEATURES:
+                present = {p.stem for p in (batch / 'features' / dirname / 'train').glob('*.npy')}
+                unresolved = expected_ids - present - set(excluded)
+                if unresolved:
+                    raise ValueError(f'{batch}: {name} missing non-excluded samples {sorted(unresolved)[:5]}')
+            unexpected = [e for e in report['errors'] if not (': missing ' in e and ' feature file(s)' in e)]
+            if unexpected:
+                raise ValueError(f'{batch}: validation failed: {unexpected[:3]}')
         for name, dirname, width_key, enabled in artifacts.FEATURES:
             marker = _read(batch / 'features' / dirname / 'extraction.json')
             config = dict(marker['config'])
@@ -174,6 +199,8 @@ def assemble(ledger_dir, output_root, repo_root, *, required_splits=('train', 'v
                 if record.get(key) != wanted[fileid].get(key):
                     raise ValueError(f'{fileid}: batch metadata differs from expected: {key}')
             found[fileid] = record
+            if fileid in excluded:
+                continue
             mode = artifacts.SPLIT_TO_MODE[record['source_split']]
             for _, dirname, _, _ in artifacts.FEATURES:
                 features.append((batch / 'features' / dirname / mode / (fileid + '.npy'), dirname, mode, fileid))
@@ -189,7 +216,7 @@ def assemble(ledger_dir, output_root, repo_root, *, required_splits=('train', 'v
         raise ValueError('final output parent directory does not exist')
     if shutil.disk_usage(parent).free - required_bytes < reserve_bytes:
         raise ValueError('insufficient free space to copy features while preserving disk reserve')
-    records = [found[r['fileid']] for r in expected['samples']]
+    records = [found[r['fileid']] for r in expected['samples'] if r['fileid'] not in excluded_all]
     report = {'dataset_root': expected['dataset_root'], 'samples': records, 'errors': []}
     splits = [s for s in artifacts.SOURCE_SPLITS if any(r['source_split'] == s for r in records)]
     artifacts.prepare(report, output, repo_root=repo_root, splits=splits)
@@ -199,7 +226,15 @@ def assemble(ledger_dir, output_root, repo_root, *, required_splits=('train', 'v
         # Copies remain independent if a batch is later archived or modified.
         shutil.copy2(source, target)
     artifacts.validate(output, repo_root=repo_root, strict=True, require_features=True)
+    if excluded_all:
+        entries = []
+        for manifest_path in batches:
+            entries.extend(exclusions.load(manifest_path.parent).values())
+        exclusions.write(output, entries, policy={'version': CROP_POLICY_VERSION,
+                                                  'clamp_limit_seconds': 2.0,
+                                                  'source': 'rolling assembly'},
+                         filename='EXCLUSIONS.json')
     pilot = set(required_splits) != set(artifacts.SOURCE_SPLITS)
     marker = 'ROLLING_PILOT_COMPLETE.json' if pilot else 'ROLLING_COMPLETE.json'
     _write(output / marker, {'samples': len(records), 'batches': len(batches), 'pilot': pilot})
-    return {'output': str(output), 'samples': len(records), 'batches': len(batches)}
+    return {'output': str(output), 'samples': len(records), 'excluded': len(excluded_all), 'batches': len(batches)}

@@ -71,6 +71,34 @@ class TrainRunnerTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'do not match'):
                 runner.check_batch(batch)
 
+    def test_exclusion_ledger_resolves_recorded_skip(self):
+        from how2sign_pipeline import exclusions
+        batch = self.root / 'batch'
+        batch.mkdir()
+        (batch / 'source_manifest.json').write_text(json.dumps({'samples': [{'fileid': 'one'}, {'fileid': 'two'}]}))
+        (batch / 'crop_decisions.json').write_text(json.dumps({'decisions': [{'id': 'two', 'status': 'skipped',
+                                                                              'reason': 'start_at_or_beyond_video_end'}]}))
+        for _, dirname, _, _ in runner.artifacts.FEATURES:
+            d = batch / 'features' / dirname / 'train'
+            d.mkdir(parents=True)
+            (d / 'one.npy').write_bytes(b'placeholder; validation mocked')
+            config = {'source_hash': runner.digest(batch / 'source_manifest.json')}
+            (d.parent / 'extraction.json').write_text(json.dumps({'config': config, 'fingerprint':
+                hashlib.sha256(json.dumps(config, sort_keys=True).encode()).hexdigest()}))
+        exclusions.write(batch, [exclusions.entry('two', 'start_at_or_beyond_video_end',
+                                                 {'duration_seconds': 10.0, 'start_seconds': 12.0},
+                                                 recoverable=True, decided_by='test',
+                                                 decided_utc='2026-12-06T00:00:00Z')])
+        report = {'errors': ['clip/train: missing 1 feature file(s)', 'videomae/train: missing 1 feature file(s)']}
+        with patch.object(runner.artifacts, 'validate', return_value=report):
+            result = runner.check_batch(batch)
+            self.assertEqual(result['validation'], 'passed')
+            self.assertEqual(result['excluded'], 1)
+            self.assertEqual(result['missing'], {'clip': 0, 'videomae': 0})
+            (batch / 'features' / runner.artifacts.FEATURES[0][1] / 'train' / 'two.npy').write_bytes(b'x')
+            with self.assertRaisesRegex(ValueError, 'excluded sample has an extracted feature'):
+                runner.check_batch(batch)
+
     def test_reserve_blocks_unsafe_growth(self):
         with patch.object(runner, 'RESERVE', 50), patch.object(runner.shutil, 'disk_usage') as usage:
             usage.return_value.free = 60

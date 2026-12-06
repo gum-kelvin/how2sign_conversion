@@ -93,6 +93,23 @@ class RollingTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'lacks required splits'):
             rolling.assemble(self.ledger, self.temp.name + '/final', self.repo, reserve_bytes=0)
 
+    def test_excluded_sample_is_omitted_from_final_output(self):
+        from how2sign_pipeline import exclusions
+        self.prepare(0)
+        self.fake_features(0)
+        self.prepare(1)
+        self.fake_features(1)
+        batch = self.ledger / 'batches' / 'part0'
+        sample = json.loads((batch / 'source_manifest.json').read_text())['samples'][0]
+        exclusions.write(batch, [exclusions.entry(sample['fileid'], 'start_at_or_beyond_video_end',
+                                                 {'duration_seconds': 1.0}, recoverable=True,
+                                                 decided_by='test', decided_utc='2026-12-06T00:00:00Z')])
+        result = rolling.assemble(self.ledger, self.temp.name + '/final', self.repo,
+                                  required_splits=('train',), reserve_bytes=0)
+        self.assertEqual(result['samples'], 1)
+        self.assertEqual(result['excluded'], 1)
+        self.assertTrue((Path(result['output']) / 'EXCLUSIONS.json').is_file())
+
     def test_rolling_reserve_guard(self):
         self.prepare(0)
         batch = self.ledger / 'batches/part0'

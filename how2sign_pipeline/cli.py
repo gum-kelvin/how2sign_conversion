@@ -68,7 +68,7 @@ def _extraction_namespace(args, dataset_root):
                            dataset_root=dataset_root, features=args.features, splits=args.splits,
                            batch_size=args.batch_size, limit=args.limit, device=args.device,
                            dry_run=args.dry_run, force=args.force, resume=args.resume,
-                           cache_dir=args.cache_dir)
+                           cache_dir=args.cache_dir, original_timing=args.original_timing)
 
 
 def cmd_extract(args):
@@ -174,6 +174,8 @@ def build_parser():
     p.add_argument('--splits', default='train,val,test')
     p.add_argument('--device', default='cuda:0'); p.add_argument('--batch-size', type=int, default=8, dest='batch_size')
     p.add_argument('--limit', type=int, default=None); p.add_argument('--cache-dir', default=None, dest='cache_dir')
+    p.add_argument('--original-timing', default=None, dest='original_timing',
+                   help='tab-separated train CSV with SENTENCE_NAME, START and END for reviewed fallback')
     for flag in ('resume', 'force', 'dry-run'):
         p.add_argument('--' + flag, action='store_true')
     common(p, repo=True); p.set_defaults(func=cmd_extract)
@@ -193,6 +195,7 @@ def build_parser():
     p.add_argument('--features', default='clip,videomae')
     p.add_argument('--device', default='cuda:0'); p.add_argument('--batch-size', type=int, default=8, dest='batch_size')
     p.add_argument('--limit', type=int, default=None); p.add_argument('--cache-dir', default=None, dest='cache_dir')
+    p.add_argument('--original-timing', default=None, dest='original_timing')
     p.add_argument('--no-features', action='store_true', dest='no_features')
     for flag in ('resume', 'force', 'dry-run', 'pilot'):
         p.add_argument('--' + flag, action='store_true')

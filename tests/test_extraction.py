@@ -109,10 +109,18 @@ class CropPolicyTests(unittest.TestCase):
         self.assertEqual(decide(9, 10, 10), ('unchanged', 10, None))
         self.assertEqual(decide(9, 10.002, 10), ('adjusted', 10, 'end_clamped_to_duration'))
         self.assertEqual(decide(9, 10.01, 10), ('adjusted', 10, 'end_clamped_to_duration'))
-        self.assertEqual(decide(9, 10.011, 10)[0], 'skipped')
+        self.assertEqual(decide(9, 11.5, 10), ('adjusted', 10, 'end_clamped_to_duration'))
+        self.assertEqual(decide(9, 12.5, 10), ('skipped', None, 'end_exceeds_clamp_limit'))
         self.assertEqual(decide(10, 10.005, 10)[2], 'start_at_or_beyond_video_end')
         self.assertEqual(decide(9, 10, None)[2], 'unknown_video_duration')
         self.assertEqual(decide(9, 9, 10)[2], 'invalid_interval')
+
+    def test_decisions_document_records_the_policy(self):
+        value = extraction.decisions_document([], original_timing_fallback=True)
+        self.assertEqual(value['policy_version'], 2)
+        self.assertEqual(value['clamp_limit_seconds'], 2.0)
+        self.assertTrue(value['original_timing_fallback'])
+        self.assertEqual(value['decisions'], [])
 
     def test_record_copy_preserves_original_times_and_marks_large_skip(self):
         class Container:
@@ -123,7 +131,7 @@ class CropPolicyTests(unittest.TestCase):
             time_base = 1000000
             def open(self, path): return Container()
         samples = [dict(fileid='a', source_id='A', folder='x', original_info=dict(START_REALIGNED=9., END_REALIGNED=10.002)),
-                   dict(fileid='b', source_id='B', folder='x', original_info=dict(START_REALIGNED=9., END_REALIGNED=11.))]
+                   dict(fileid='b', source_id='B', folder='x', original_info=dict(START_REALIGNED=9., END_REALIGNED=12.5))]
         records, decisions = extraction.crop_records(samples, AV())
         self.assertEqual(records[0]['original_info']['END_REALIGNED'], 10)
         self.assertEqual(samples[0]['original_info']['END_REALIGNED'], 10.002)

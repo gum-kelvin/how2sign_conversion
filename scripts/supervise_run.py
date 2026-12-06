@@ -104,7 +104,7 @@ def last_extraction_activity(shard):
     return max(times, default=None)
 
 
-def snapshot(run_status):
+def snapshot(run_status, disk_sample=None):
     completed = []
     for path in sorted(ROOT.glob('train-shard*-result.json')):
         result = read_json(path, {})
@@ -126,11 +126,20 @@ def snapshot(run_status):
         current['skip_decisions'] = sum(d.get('status') == 'skipped' for d in
                                         read_json(batch / 'crop_decisions.json', {}).get('decisions', []))
     backed_up = sum(read_json(p, {}).get('status') == 'cleaned' for p in ROOT.glob('train-shard*-backup.json'))
-    return {'time_utc': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
-            'paused': PAUSE.exists(), 'runner_active': active('h2s-train-runner'),
-            'backup_active': active('h2s-verified-backup'), 'current': current,
-            'completed': completed, 'raw_backups_cleaned': backed_up, 'runner_status': run_status,
-            'free_bytes': shutil.disk_usage(ROOT).free, 'reserved_bytes': runner.RESERVE}
+    now = time.time()
+    free = shutil.disk_usage(ROOT).free
+    value = {'time_utc': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(now)),
+             'paused': PAUSE.exists(), 'runner_active': active('h2s-train-runner'),
+             'backup_active': active('h2s-verified-backup'), 'current': current,
+             'completed': completed, 'raw_backups_cleaned': backed_up, 'runner_status': run_status,
+             'review_backlog': {'count': sum(x['validation'] != 'passed' for x in completed),
+                                'shards': [x['shard'] for x in completed if x['validation'] != 'passed']},
+             'free_bytes': free, 'reserved_bytes': runner.RESERVE}
+    if disk_sample and disk_sample.get('time') and disk_sample.get('free', 0) > free:
+        rate = (disk_sample['free'] - free) / max(1, now - disk_sample['time'])
+        if rate > 0:
+            value['reserve_eta_hours'] = round((free - runner.RESERVE) / rate / 3600, 1)
+    return value
 
 
 def main():
@@ -142,8 +151,22 @@ def main():
         while True:
             now = time.time()
             run_status = read_json(ROOT / 'train-runner-status.json', {})
-            data = snapshot(run_status)
+            data = snapshot(run_status, state.get('disk_sample'))
             write_json(ROOT / 'progress-summary.json', data)
+            last_alert = state.setdefault('last_alert', {})
+            backlog = data['review_backlog']
+            if backlog['count'] and now - last_alert.get('review:backlog', 0) >= 6 * WINDOW:
+                alert('review', f"{backlog['count']} train shard(s) need review: {backlog['shards']}; "
+                      'raw archives stay pinned until they are repaired or excluded (scripts/review_shards.py)')
+                last_alert['review:backlog'] = now
+            eta = data.get('reserve_eta_hours')
+            if eta is not None and eta < 48 and now - last_alert.get('disk:reserve', 0) >= 6 * WINDOW:
+                alert('disk', f'projected {eta} h until the 50 GiB reserve at the recent consumption rate; '
+                      f"free={data['free_bytes'] / 2**30:.1f} GiB")
+                last_alert['disk:reserve'] = now
+            sample = state.get('disk_sample')
+            if not sample or now - sample.get('time', 0) >= WINDOW:
+                state['disk_sample'] = {'time': now, 'free': data['free_bytes']}
             if data['runner_active'] and run_status.get('stage') == 'extracting':
                 shard = run_status.get('shard')
                 last_activity = last_extraction_activity(shard) if isinstance(shard, int) else None

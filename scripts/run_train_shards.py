@@ -22,7 +22,7 @@ LEDGER = ROOT / 'full-ledger'
 PYTHON = '/opt/tljh/user/bin/python3'
 CONVERTER = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(CONVERTER))
-from how2sign_pipeline import artifacts
+from how2sign_pipeline import artifacts, exclusions
 
 
 def status(value):
@@ -125,6 +125,7 @@ def check_batch(batch):
     decisions = json.loads((batch / 'crop_decisions.json').read_text())['decisions']
     preflight = {d['id'] for d in decisions if d.get('status') == 'skipped' and not d.get('feature')}
     expected = {s['fileid'] for s in source['samples']}
+    excluded = exclusions.load(batch, expected)
     missing = {}
     for name, dirname, _, _ in artifacts.FEATURES:
         marker = json.loads((batch / 'features' / dirname / 'extraction.json').read_text())
@@ -134,15 +135,19 @@ def check_batch(batch):
             raise ValueError(f'{name}: feature marker does not match source manifest')
         present = {p.stem for p in (batch / 'features' / dirname / 'train').glob('*.npy')}
         absent = expected - present
+        if set(excluded) & present:
+            raise ValueError(f'{name}: excluded sample has an extracted feature')
         recorded = preflight | {d['id'] for d in decisions if d.get('status') == 'skipped' and d.get('feature') == name}
-        if absent != recorded:
-            raise ValueError(f'{name}: missing IDs do not match recorded skips')
-        missing[name] = len(absent)
+        unresolved = absent - set(excluded)
+        if unresolved != recorded - set(excluded):
+            raise ValueError(f'{name}: missing IDs do not match recorded skips or exclusions')
+        missing[name] = len(unresolved)
     unexpected = [e for e in report['errors'] if not (': missing ' in e and ' feature file(s)' in e)]
     if unexpected:
         raise ValueError(f'batch validation failed: {unexpected[:3]}')
     return {'validation': 'needs_review' if any(missing.values()) else 'passed', 'missing': missing,
-            'samples': len(expected), 'adjusted': sum(d.get('status') == 'adjusted' for d in decisions)}
+            'excluded': len(excluded), 'samples': len(expected),
+            'adjusted': sum(d.get('status') == 'adjusted' for d in decisions)}
 
 
 def main():

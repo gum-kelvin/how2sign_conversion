@@ -598,6 +598,17 @@ Notes:
 - `--limit N` caps the number of samples per split. Use it for pilots.
 - `--device cpu` runs without a GPU (very slow) and is useful for a 1 sample
   check.
+- `--original-timing PATH` is for reviewed repairs only. When a realigned
+  interval starts at/after the media end or overruns by more than the 2 second
+  clamp limit, the dataset's original `START`/`END` is substituted only if it
+  fits inside the media. Both intervals are recorded in `crop_decisions.json`.
+  Do not treat the original segmentation as proof that the signer matches the
+  transcript.
+- End overruns up to 2 seconds are clamped to the probed media duration and
+  recorded (never silently); intervals shorter than one frame are extended by at
+  most one frame. Samples the policy cannot represent are recorded in the
+  batch's `exclusions.json` by `scripts/review_shards.py` instead of being
+  silently dropped.
 - Output `val` is written to the model's `dev` folder automatically.
 
 ---
@@ -1087,3 +1098,13 @@ any generated artifacts.
 - The extractor revision fingerprint is `01fb55535d593ab489aa42f59321f714446a3a16f40bd58f9f85d603f357fe27`. Resume accepts the immediately preceding audited serial extractor only after the existing settings/source checks and array validation; it preserves the previous marker for audit. Final assembly recognizes the explicitly audited revisions under the same crop policy. Other extraction settings remain subject to the existing compatibility checks.
 - Tested serial versus prefetched frames for 12 real shard 12 segments: all frame counts and RGB hashes matched, with eight outstanding tasks observed (serial 11.5 s; prefetch 3.9 s, including hashing and concurrent production activity). A real isolated CLIP resume reused an existing array, wrote an audit marker, regenerated another `(433, 2048)` array and matched its production reference exactly (maximum absolute difference 0). Four focused tests cover queue ordering, the estimate budget, oversize synchronous fallback and resuming with remaining records. The full regression suite ran 104 tests, one skipped. These tests do not establish throughput or validate every possible interruption.
 - Paused and restarted the train runner at 08:06 EAT to load the change; earlier samples and checkpoint files were retained. The supervisor was temporarily paused during the switch and then re-enabled; backup continued. The runner revalidates completed batches before resuming shard 12. A `KeyboardInterrupt` in the runner log at the switch is intentional. Email alerts remain unreliable. Revert, if needed, requires restoring the prior extractor and rolling compatibility code and handling the new revision's markers; do not simply delete completed features or force a mixed run.
+
+### 2026-12-06: crop policy v2, review repair and exclusion ledger
+
+- At the project lead's request, resolved the train-shard `needs_review` backlog instead of retaining whole shards indefinitely. This supersedes the 2026-12-01 caution against clamping for the bounded cases below; every changed interval is recorded in `crop_decisions.json`, and the previous decision file is archived by SHA-256 before rewrite.
+- Crop policy v2 (`version: 2`): an end overrun up to 2.0 s is clamped to the probed container duration (`end_clamped_to_duration`) with the original end, duration and overrun recorded; an interval shorter than one source frame is extended by at most one frame (`end_extended_to_frame`); and `--original-timing PATH` substitutes the dataset's original START/END only when the realigned interval cannot be represented and the original interval fits inside the media (`original_timing_fallback`). A packet-level probe of checked sources showed the last packet end equals the container duration, so clamping does not discard frames present in those files. Original annotations are not modified. Original timings are How2 segmentation, not proof that the signer matches the transcript; the four fallbacks are recorded for review.
+- Added `how2sign_pipeline/exclusions.py` and a per-batch `exclusions.json`. Each entry records id, source id, reason, start/end/duration/overrun, original timing where available, source-video skip count, video size, decision and recoverability. `check_batch` accepts an absent feature only when it is a recorded crop skip or an exclusion; `assemble` omits excluded samples and writes `EXCLUSIONS.json` into the final output.
+- Repair result across the 21 review shards through shard 37 (112 distinct skipped samples): 56 samples now have both feature arrays - 50 end clamps, 4 original-timing fallbacks and 2 frame extensions - and 56 are excluded (shards 11: 9, 17: 2, 18: 2, 19: 3, 26: 3, 30: 6, 31: 2, 33: 4, 34: 1, 35: 10, 36: 14). All 21 shards report `passed`; no review shard remains unresolved. Excluded samples are recoverable only if a correct source video is reacquired; their remote raw-archive backup is retained.
+- Added `scripts/review_shards.py` to classify and apply this policy. It is read-only by default; `--extract`, `--write-exclusions` and `--recheck` are explicit. The supervisor now records a review backlog and projects time to the 50 GiB reserve from an hourly disk sample, alerting when the reserve is projected within 48 hours.
+- Verification: the focused suite (crop policy, exclusions, train runner, rolling assembly, review helper) ran 26 tests in the reconciled checkout and passed. The full local suite ran 116 tests: 106 passed, 9 errors from the pre-existing installer git-clone fixture against the dirty ViPo checkout, and 1 skipped.
+- Operational: the backup worker and supervisor were deliberately restarted to load the exclusion-aware and alerting code; `KeyboardInterrupt` entries at those times are intentional. The train extraction continued.

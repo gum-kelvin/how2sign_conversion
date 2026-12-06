@@ -14,13 +14,40 @@ from types import SimpleNamespace
 
 FEATURES = {'clip': ('vit_extract_feature', 'clip-vit-large-patch14_feat_How2Sign', 'openai/clip-vit-large-patch14', 2048), 'videomae': ('mae_extract_feature', 'mae_feat_How2Sign', 'MCG-NJU/videomae-large', 1024)}
 CROP_TOLERANCE_SECONDS = 0.01
+CROP_CLAMP_LIMIT_SECONDS = 2.0
+CROP_POLICY_VERSION = 2
+CROP_POLICY_V1 = {'end_overrun_tolerance_seconds': CROP_TOLERANCE_SECONDS, 'version': 1}
 LEGACY_EXTRACTION_HASH = 'a70ae1a7ffa2dbb508aa40e067b1538ec6c98adab64a855a9c66af6485a81e27'
 SERIAL_EXTRACTION_HASH = '51b25506d328faca2d510dd0616359245f14d7d7df320aefb47b82a487d820e1'
 ROUNDING_BUG_EXTRACTION_HASH = 'b93de7c5afb2729f79dbf165ce18cebf7ee79a53d4a59a05ab830e2351cc8b3b'
+POLICY_V1_EXTRACTION_HASH = '01fb55535d593ab489aa42f59321f714446a3a16f40bd58f9f85d603f357fe27'
 
 
-def classify_crop(start, end, duration, tolerance=CROP_TOLERANCE_SECONDS):
-    """Return a decision without changing the original annotation."""
+def crop_policy(original_timing_fallback=False):
+    """Describe every crop rule that can change a selected interval."""
+    return {'end_overrun_tolerance_seconds': CROP_TOLERANCE_SECONDS,
+            'end_overrun_clamp_limit_seconds': CROP_CLAMP_LIMIT_SECONDS,
+            'frame_extension': True,
+            'original_timing_fallback': bool(original_timing_fallback),
+            'version': CROP_POLICY_VERSION}
+
+
+def decisions_document(decisions, original_timing_fallback=False):
+    return {'tolerance_seconds': CROP_TOLERANCE_SECONDS,
+            'clamp_limit_seconds': CROP_CLAMP_LIMIT_SECONDS,
+            'policy_version': CROP_POLICY_VERSION,
+            'original_timing_fallback': bool(original_timing_fallback),
+            'decisions': decisions}
+
+
+def classify_crop(start, end, duration, tolerance=CROP_TOLERANCE_SECONDS,
+                  clamp_limit=CROP_CLAMP_LIMIT_SECONDS):
+    """Return a decision without changing the original annotation.
+
+    An end beyond the media is clamped only while at least the start is inside
+    the file and the overrun is within ``clamp_limit``. Larger overruns are
+    returned for review instead of silently selecting a different segment.
+    """
     import math
     if duration is None or not math.isfinite(duration) or duration <= 0:
         return 'skipped', None, 'unknown_video_duration'
@@ -29,16 +56,23 @@ def classify_crop(start, end, duration, tolerance=CROP_TOLERANCE_SECONDS):
     if start >= duration:
         return 'skipped', None, 'start_at_or_beyond_video_end'
     overrun = end - duration
+    if overrun > clamp_limit + 1e-9:
+        return 'skipped', None, 'end_exceeds_clamp_limit'
     if overrun > tolerance + 1e-9:
-        return 'skipped', None, 'end_exceeds_tolerance'
+        return 'adjusted', duration, 'end_clamped_to_duration'
     if overrun > 0:
         return 'adjusted', duration, 'end_clamped_to_duration'
     return 'unchanged', end, None
 
 
-def crop_records(samples, av):
-    """Probe each source once; return adjusted copies and an auditable decision list."""
-    durations, records, decisions = {}, [], []
+def crop_records(samples, av, original_timing=None):
+    """Probe each source once; return adjusted copies and an auditable decision list.
+
+    ``original_timing`` optionally maps a sentence name to the dataset's
+    original ``(START, END)``. It is used only when the realigned interval
+    cannot be represented at all, and the substitution is recorded.
+    """
+    durations, frame_rates, records, decisions = {}, {}, [], []
     for sample in samples:
         path = sample['folder']
         if path not in durations:
@@ -47,15 +81,43 @@ def crop_records(samples, av):
                     # Match the actual reader's multiplication exactly. Division
                     # can round one ULP above it and trigger a false overrun.
                     durations[path] = container.duration * (1 / av.time_base) if container.duration is not None else None
+                    streams = getattr(getattr(container, 'streams', None), 'video', None)
+                    frame_rates[path] = float(streams[0].average_rate) if streams and streams[0].average_rate else None
             except (OSError, ValueError):
                 durations[path] = None
+                frame_rates[path] = None
+        duration = durations[path]
         info = sample['original_info']
         start, end = info['START_REALIGNED'], info['END_REALIGNED']
-        status, adjusted, reason = classify_crop(start, end, durations[path])
-        if status != 'unchanged':
+        status, adjusted, reason = classify_crop(start, end, duration)
+        fallback = (original_timing or {}).get(sample['source_id'])
+        if status == 'skipped' and fallback:
+            old_start, old_end = start, end
+            candidate_status, candidate_adjusted, candidate_reason = classify_crop(*fallback, duration)
+            if candidate_status != 'skipped':
+                start, end = fallback
+                status = 'adjusted'
+                adjusted = candidate_adjusted if candidate_adjusted is not None else end
+                reason = 'original_timing_fallback'
+                decisions.append({'id': sample['fileid'], 'source_id': sample['source_id'], 'video': path,
+                                  'start': old_start, 'original_end': old_end, 'duration': duration,
+                                  'adjusted_end': adjusted, 'status': status, 'reason': reason,
+                                  'overrun_seconds': max(0.0, old_end - (duration or 0.0)),
+                                  'fallback_start': start, 'fallback_end': end})
+                info = dict(info, START_REALIGNED=start, END_REALIGNED=end)
+        if status in ('unchanged', 'adjusted') and frame_rates.get(path):
+            effective_end = adjusted if adjusted is not None else end
+            frame = 1 / frame_rates[path]
+            if effective_end - start < frame - 1e-9:
+                extended = min(start + frame, duration)
+                if extended > effective_end:
+                    status, adjusted, reason = 'adjusted', extended, 'end_extended_to_frame'
+        if status != 'unchanged' and (not decisions or decisions[-1].get('id') != sample['fileid']):
             decisions.append({'id': sample['fileid'], 'source_id': sample['source_id'], 'video': path,
-                              'start': start, 'original_end': end, 'duration': durations[path],
-                              'adjusted_end': adjusted, 'status': status, 'reason': reason})
+                              'start': start, 'original_end': end, 'duration': duration,
+                              'adjusted_end': adjusted, 'status': status, 'reason': reason,
+                              'overrun_seconds': max(0.0, end - (duration or 0.0)) if duration else None,
+                              'frame_rate': frame_rates.get(path)})
         record = dict(sample)
         record['original_info'] = dict(info)
         if adjusted is not None:
@@ -104,13 +166,17 @@ def migrate_legacy_marker(marker, config, source, feature_root, width, np, av=No
     old = previous.get('config', {})
     old_code = dict(old.get('code', {}))
     previous_code = old_code.pop('extraction.py', None)
-    if previous_code not in (LEGACY_EXTRACTION_HASH, ROUNDING_BUG_EXTRACTION_HASH, SERIAL_EXTRACTION_HASH):
+    policy_upgrade = (previous_code in (LEGACY_EXTRACTION_HASH, ROUNDING_BUG_EXTRACTION_HASH,
+                                        SERIAL_EXTRACTION_HASH, POLICY_V1_EXTRACTION_HASH) and
+                      old.get('crop_policy') == CROP_POLICY_V1 and
+                      config.get('crop_policy', {}).get('version') == CROP_POLICY_VERSION)
+    if previous_code not in (LEGACY_EXTRACTION_HASH, ROUNDING_BUG_EXTRACTION_HASH, SERIAL_EXTRACTION_HASH) and not policy_upgrade:
         return False
     new_code = dict(config['code'])
     new_code.pop('extraction.py', None)
-    old_other = {k: v for k, v in old.items() if k != 'code'}
+    old_other = {k: v for k, v in old.items() if k != 'code' and not (k == 'crop_policy' and policy_upgrade)}
     new_other = {k: v for k, v in config.items() if k != 'code' and
-                 (previous_code != LEGACY_EXTRACTION_HASH or k != 'crop_policy')}
+                 not (k == 'crop_policy' and (previous_code == LEGACY_EXTRACTION_HASH or policy_upgrade))}
     if old_code != new_code or old_other != new_other:
         return False
     old_fingerprint = hashlib.sha256(json.dumps(old, sort_keys=True).encode()).hexdigest()
@@ -120,6 +186,8 @@ def migrate_legacy_marker(marker, config, source, feature_root, width, np, av=No
     for path in feature_root.glob('*/*.npy'):
         record = by_id.get(path.stem)
         if record is None:
+            return False
+        if policy_upgrade and record['_crop_status'] == 'skipped':
             return False
         if previous_code == LEGACY_EXTRACTION_HASH and record['_crop_status'] != 'unchanged':
             return False
@@ -271,9 +339,25 @@ def _extract(args):
         raise ValueError('output-root must be separate from raw data')
     check_rolling_reserve(out)
     assert_source_unchanged(source['samples'])
-    processed, decisions = crop_records(source['samples'], av)
+    original_timing_path = getattr(args, 'original_timing', None)
+    original_timing = None
+    if original_timing_path:
+        import csv
+        with Path(original_timing_path).open(newline='', encoding='utf-8-sig') as stream:
+            reader = csv.DictReader(stream, delimiter='\t')
+            fields = set(reader.fieldnames or ())
+            if not {'SENTENCE_NAME', 'START', 'END'} <= fields:
+                raise ValueError(f'{original_timing_path}: expected SENTENCE_NAME, START and END columns')
+            original_timing = {row['SENTENCE_NAME']: (float(row['START']), float(row['END'])) for row in reader}
+    processed, decisions = (crop_records(source['samples'], av, original_timing)
+                            if original_timing is not None else crop_records(source['samples'], av))
     decisions_path = out / 'crop_decisions.json'
-    _json(decisions_path, {'tolerance_seconds': CROP_TOLERANCE_SECONDS, 'decisions': decisions})
+    if decisions_path.is_file():
+        previous = decisions_path.read_bytes()
+        archive = out / f'crop_decisions.previous-{hashlib.sha256(previous).hexdigest()[:12]}.json'
+        if not archive.exists():
+            archive.write_bytes(previous)
+    _json(decisions_path, decisions_document(decisions, original_timing is not None))
     sys.path.insert(0, str(repo))
     helpers = importlib.import_module('preprocess.SP_FT.helpers')
     helpers.av = av  # Current repository decoder omits this import.
@@ -286,7 +370,7 @@ def _extract(args):
             return original_read(fname, start_time=start_time, end_time=end_time)
         # Decoder guard is installed only during each iterator's lifetime.
         config = {'model': model, 'layer': -1, 'scales': [1, 2] if feature == 'clip' else [], 'overlap': 8, 'batch_size': args.batch_size, 'versions': dependency_versions(),
-                  'crop_policy': {'end_overrun_tolerance_seconds': CROP_TOLERANCE_SECONDS, 'version': 1},
+                  'crop_policy': crop_policy(original_timing is not None),
                   'source_hash': hashlib.sha256(source_path.read_bytes()).hexdigest(),
                   'code': {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in [repo/'preprocess/SP_FT'/f'{script}.py', repo/'preprocess/SP_FT/helpers.py', repo/'preprocess/SP_FT/s2wrapper.py', Path(__file__)]}}
         fingerprint = hashlib.sha256(json.dumps(config, sort_keys=True).encode()).hexdigest()
@@ -359,8 +443,7 @@ def _extract(args):
                         reports.append({'id': fileid, 'feature': feature, 'status': 'skipped_empty_decode'})
                         decisions.append({'id': fileid, 'feature': feature, 'status': 'skipped',
                                           'reason': 'empty_video_decode'})
-                        _json(decisions_path, {'tolerance_seconds': CROP_TOLERANCE_SECONDS,
-                                               'decisions': decisions})
+                        _json(decisions_path, decisions_document(decisions, original_timing is not None))
                         _json(out/'extraction_report.json', {'samples': reports, 'fingerprint': fingerprint})
                         continue
                     shape = check_array(array, width, fileid)
