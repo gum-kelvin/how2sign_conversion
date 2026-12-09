@@ -166,10 +166,18 @@ def migrate_legacy_marker(marker, config, source, feature_root, width, np, av=No
     old = previous.get('config', {})
     old_code = dict(old.get('code', {}))
     previous_code = old_code.pop('extraction.py', None)
-    policy_upgrade = (previous_code in (LEGACY_EXTRACTION_HASH, ROUNDING_BUG_EXTRACTION_HASH,
-                                        SERIAL_EXTRACTION_HASH, POLICY_V1_EXTRACTION_HASH) and
-                      old.get('crop_policy') == CROP_POLICY_V1 and
-                      config.get('crop_policy', {}).get('version') == CROP_POLICY_VERSION)
+    old_policy = old.get('crop_policy') or {}
+    new_policy = config.get('crop_policy') or {}
+    # Using reviewed original timings only toggles an input option. All other
+    # recorded policy fields must match, and every reused array is validated.
+    same_revision_toggle = (old_policy.get('version') == CROP_POLICY_VERSION and
+                            new_policy.get('version') == CROP_POLICY_VERSION and
+                            {k: v for k, v in old_policy.items() if k != 'original_timing_fallback'} ==
+                            {k: v for k, v in new_policy.items() if k != 'original_timing_fallback'})
+    policy_upgrade = ((previous_code in (LEGACY_EXTRACTION_HASH, ROUNDING_BUG_EXTRACTION_HASH,
+                                         SERIAL_EXTRACTION_HASH, POLICY_V1_EXTRACTION_HASH) and
+                       old_policy == CROP_POLICY_V1 and
+                       new_policy.get('version') == CROP_POLICY_VERSION) or same_revision_toggle)
     if previous_code not in (LEGACY_EXTRACTION_HASH, ROUNDING_BUG_EXTRACTION_HASH, SERIAL_EXTRACTION_HASH) and not policy_upgrade:
         return False
     new_code = dict(config['code'])

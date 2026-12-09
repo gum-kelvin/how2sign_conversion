@@ -259,7 +259,9 @@ def extract_repairs(batches, args):
                    '--repo-root', str(args.repo), '--dataset-root', str(args.dataset),
                    '--output-root', str(batch), '--features', 'clip,videomae',
                    '--splits', 'train', '--device', args.device, '--batch-size', '8', '--resume']
-        if any(row['detail'] == 'original_timing_fallback' for row in repairs):
+        if args.timing:
+            # Deterministic across reruns: a failed attempt must not hide a
+            # fallback candidate by rewriting the decision file.
             command += ['--original-timing', str(args.timing)]
         env = dict(os.environ, HF_HUB_OFFLINE='1', TRANSFORMERS_OFFLINE='1', PYTHONDONTWRITEBYTECODE='1')
         log = args.root / f'train-shard{number:03d}-review.log'

@@ -1,6 +1,7 @@
 """Extraction orchestration tests: guards that run without numpy/torch installed."""
 from pathlib import Path
 from types import SimpleNamespace
+import hashlib
 import json
 import os
 import shutil
@@ -137,6 +138,29 @@ class CropPolicyTests(unittest.TestCase):
         self.assertEqual(samples[0]['original_info']['END_REALIGNED'], 10.002)
         self.assertEqual(records[1]['_crop_status'], 'skipped')
         self.assertEqual([d['status'] for d in decisions], ['adjusted', 'skipped'])
+
+    @unittest.skipUnless(numpy_available(), 'requires numpy')
+    def test_policy_toggle_reuses_validated_arrays(self):
+        import numpy as np
+        from how2sign_pipeline.npyio import write_float
+        with tempfile.TemporaryDirectory() as temp:
+            feature = Path(temp) / 'features' / 'clip'
+            (feature / 'train').mkdir(parents=True)
+            write_float(feature / 'train' / 'a.npy', 1, 2048)
+            old = {'model': 'm', 'other': 1, 'crop_policy': extraction.crop_policy(False),
+                   'code': {'extraction.py': 'old', 'helper.py': 'same'}}
+            marker = feature / 'extraction.json'
+            marker.write_text(json.dumps({'config': old, 'fingerprint': hashlib.sha256(
+                json.dumps(old, sort_keys=True).encode()).hexdigest()}))
+            new = json.loads(json.dumps(old))
+            new['crop_policy'] = extraction.crop_policy(True)
+            new['code'] = {'extraction.py': 'new', 'helper.py': 'same'}
+            source = [{'fileid': 'a', '_crop_status': 'unchanged'}]
+            self.assertTrue(extraction.migrate_legacy_marker(marker, new, source, feature, 2048, np))
+            marker.write_text(json.dumps({'config': old, 'fingerprint': hashlib.sha256(
+                json.dumps(old, sort_keys=True).encode()).hexdigest()}))
+            new['crop_policy']['end_overrun_clamp_limit_seconds'] = 99.0
+            self.assertFalse(extraction.migrate_legacy_marker(marker, new, source, feature, 2048, np))
 
     def test_adjusted_end_matches_reader_floating_point_calculation(self):
         class Container:
