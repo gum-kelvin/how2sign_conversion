@@ -33,6 +33,7 @@ class SupervisorTests(unittest.TestCase):
     def test_retry_only_transient_or_unexpected_interruptions(self):
         self.assertTrue(supervisor.retryable({'stage': 'extracting'}))
         self.assertTrue(supervisor.retryable({'stage': 'stopped', 'error': 'curl exit status 28.'}))
+        self.assertTrue(supervisor.retryable({'stage': 'stopped', 'error': 'curl exit status 92.'}))
         self.assertFalse(supervisor.retryable({'stage': 'stopped', 'error': 'checksum mismatch'}))
         self.assertFalse(supervisor.retryable({'stage': 'stopped', 'error': 'disk full'}))
         self.assertFalse(supervisor.retryable({'stage': 'range_finished'}))

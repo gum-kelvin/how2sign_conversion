@@ -80,7 +80,7 @@ def retryable(status):
     return any(s in error for s in ('TimeoutError', 'ConnectionResetError', 'ConnectionError',
                                     'RemoteDisconnected', 'exit status 6.', 'exit status 7.',
                                     'exit status 18.', 'exit status 28.', 'exit status 35.',
-                                    'exit status 52.', 'exit status 56.'))
+                                    'exit status 52.', 'exit status 56.', 'exit status 92.'))
 
 
 def launch(session, script, log, args=()):
