@@ -55,7 +55,7 @@ class TrainRunnerTests(unittest.TestCase):
     def test_only_recorded_skips_are_allowed(self):
         batch = self.root / 'batch'
         batch.mkdir()
-        (batch / 'source_manifest.json').write_text(json.dumps({'samples': [{'fileid': 'one'}, {'fileid': 'two'}]}))
+        (batch / 'source_manifest.json').write_text(json.dumps({'samples': [{'fileid': 'one', 'source_split': 'train'}, {'fileid': 'two', 'source_split': 'train'}]}))
         (batch / 'crop_decisions.json').write_text(json.dumps({'decisions': [{'id': 'two', 'status': 'skipped'}]}))
         for _, dirname, _, _ in runner.artifacts.FEATURES:
             d = batch / 'features' / dirname / 'train'
@@ -75,7 +75,7 @@ class TrainRunnerTests(unittest.TestCase):
         from how2sign_pipeline import exclusions
         batch = self.root / 'batch'
         batch.mkdir()
-        (batch / 'source_manifest.json').write_text(json.dumps({'samples': [{'fileid': 'one'}, {'fileid': 'two'}]}))
+        (batch / 'source_manifest.json').write_text(json.dumps({'samples': [{'fileid': 'one', 'source_split': 'train'}, {'fileid': 'two', 'source_split': 'train'}]}))
         (batch / 'crop_decisions.json').write_text(json.dumps({'decisions': [{'id': 'two', 'status': 'skipped',
                                                                               'reason': 'start_at_or_beyond_video_end'}]}))
         for _, dirname, _, _ in runner.artifacts.FEATURES:

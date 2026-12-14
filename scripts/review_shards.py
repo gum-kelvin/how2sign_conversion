@@ -60,12 +60,13 @@ def read_timing(path):
 
 
 def batch_number(path):
-    return int(Path(path).name[11:14])
+    return int(Path(path).name.rsplit('shard', 1)[-1])
 
 
-def feature_present(batch, fileid):
+def feature_present(batch, fileid, split):
+    mode = artifacts.SPLIT_TO_MODE[split]
     return [name for name, dirname, _, _ in artifacts.FEATURES
-            if (batch / 'features' / dirname / 'train' / (fileid + '.npy')).is_file()]
+            if (batch / 'features' / dirname / mode / (fileid + '.npy')).is_file()]
 
 
 def probe(path):
@@ -77,7 +78,7 @@ def probe(path):
         return duration, rate
 
 
-def classify_batch(batch, timing):
+def classify_batch(batch, timing, split='train'):
     """Return one record per distinct skipped sample and a proposed action."""
     source = read_json(batch / 'source_manifest.json', {})
     decisions = read_json(batch / 'crop_decisions.json', {}).get('decisions', [])
@@ -96,9 +97,10 @@ def classify_batch(batch, timing):
         elif row['crop'] is None:
             row['crop'] = decision
     result = []
+    mode = artifacts.SPLIT_TO_MODE[split]
     for fileid in sorted(set(samples) - set(rows)):
         missing = [name for name, dirname, _, _ in artifacts.FEATURES
-                   if not (batch / 'features' / dirname / 'train' / (fileid + '.npy')).is_file()]
+                   if not (batch / 'features' / dirname / mode / (fileid + '.npy')).is_file()]
         if missing:
             sample = samples[fileid]
             rows[fileid] = {'id': fileid, 'feature_skips': [], 'crop': None, 'sample': sample,
@@ -123,7 +125,7 @@ def classify_batch(batch, timing):
         if row.get('pending_features'):
             action = 'repair'
             detail = 'pending_feature'
-        elif feature_present(batch, fileid):
+        elif feature_present(batch, fileid, split):
             action = 'manual'
             detail = 'feature already exists for a skipped sample'
         elif duration is None or start is None or end is None:
@@ -169,11 +171,11 @@ def classify_batch(batch, timing):
 
 def collect(args):
     timing = read_timing(args.timing) if args.timing else {}
-    status = read_json(args.root / 'train-runner-status.json', {})
+    status = read_json(args.root / f'{args.split}-runner-status.json', {})
     active = status.get('shard') if status.get('stage') in (
         'download_verify', 'unpack_verify', 'prepared', 'extracting') else None
     batches = {}
-    for path in sorted((args.ledger / 'batches').glob('train_shard*')):
+    for path in sorted((args.ledger / 'batches').glob(f'{args.split}_shard*')):
         number = batch_number(path)
         if args.shards and number not in args.shards:
             continue
@@ -182,7 +184,7 @@ def collect(args):
             continue
         if not (path / 'source_manifest.json').is_file():
             continue
-        rows = classify_batch(path, timing)
+        rows = classify_batch(path, timing, args.split)
         if rows:
             batches[number] = rows
     return batches
@@ -203,7 +205,8 @@ def summarize(batches):
 def retention_bytes(root, numbers):
     total = 0
     for number in numbers:
-        for path in (root / 'raw' / f'shard{number:03d}', root / f'shard_{number:03d}_083.zip'):
+        paths = [root / 'raw' / f'shard{number:03d}', *root.glob(f'shard_{number:03d}_*.zip')]
+        for path in paths:
             if not path.exists():
                 continue
             if path.is_dir():
@@ -258,7 +261,7 @@ def extract_repairs(batches, args):
         command = [args.python, '-u', '-m', 'how2sign_pipeline', 'extract',
                    '--repo-root', str(args.repo), '--dataset-root', str(args.dataset),
                    '--output-root', str(batch), '--features', 'clip,videomae',
-                   '--splits', 'train', '--device', args.device, '--batch-size', '8', '--resume']
+                   '--splits', args.split, '--device', args.device, '--batch-size', '8', '--resume']
         if args.timing:
             # Deterministic across reruns: a failed attempt must not hide a
             # fallback candidate by rewriting the decision file.
@@ -277,13 +280,13 @@ def recheck(batches, args):
     import run_train_shards as runner
     numbers = set(batches) | set(args.shards)
     if not args.shards:
-        numbers |= {int(path.name[11:14]) for path in args.root.glob('train-shard*-result.json')
+        numbers |= {int(path.name.split('-shard')[1][:3]) for path in args.root.glob(f'{args.split}-shard*-result.json')
                     if read_json(path, {}).get('validation') != 'passed'}
     passed = []
     for number in sorted(numbers):
-        batch = args.ledger / 'batches' / f'train_shard{number:03d}'
+        batch = args.ledger / 'batches' / f'{args.split}_shard{number:03d}'
         result = runner.check_batch(batch)
-        result_path = args.root / f'train-shard{number:03d}-result.json'
+        result_path = args.root / f'{args.split}-shard{number:03d}-result.json'
         if result['validation'] == 'passed':
             write_json(result_path, result)
             passed.append(number)
@@ -294,12 +297,14 @@ def recheck(batches, args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument('--split', choices=('train', 'val', 'test'), default='train')
     parser.add_argument('--root', type=Path, default=DEFAULT_ROOT)
     parser.add_argument('--ledger', type=Path, default=DEFAULT_LEDGER)
     parser.add_argument('--dataset', type=Path, default=DEFAULT_DATASET)
     parser.add_argument('--repo', type=Path, default=DEFAULT_REPO)
     parser.add_argument('--python', default=DEFAULT_PYTHON)
-    parser.add_argument('--timing', type=Path, default=DEFAULT_DATASET / 'how2sign_train.csv')
+    parser.add_argument('--timing', type=Path, default=None,
+                        help='original timing CSV; defaults to the train CSV for --split train')
     parser.add_argument('--device', default='cuda:0')
     parser.add_argument('--shards', default='', help='comma separated shard numbers')
     parser.add_argument('--decided-by', default='review_shards.py crop policy v2 (project lead instruction)')
@@ -308,6 +313,8 @@ def main():
     parser.add_argument('--recheck', action='store_true')
     parser.add_argument('--extract', action='store_true')
     args = parser.parse_args()
+    if args.timing is None and args.split == 'train':
+        args.timing = DEFAULT_DATASET / 'how2sign_train.csv'
     args.shards = {int(x) for x in args.shards.split(',') if x} if args.shards else set()
     batches = collect(args)
     counts, shard_counts = summarize(batches)
@@ -326,7 +333,7 @@ def main():
         print('repaired shards', extract_repairs(batches, args))
         batches = collect(args)
     if args.write_exclusions:
-        added = {number: write_exclusions(args.ledger / 'batches' / f'train_shard{number:03d}', rows, args)
+        added = {number: write_exclusions(args.ledger / 'batches' / f'{args.split}_shard{number:03d}', rows, args)
                  for number, rows in batches.items()}
         print('exclusions added', {k: v for k, v in added.items() if v})
         batches = collect(args)
