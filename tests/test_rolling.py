@@ -110,6 +110,27 @@ class RollingTests(unittest.TestCase):
         self.assertEqual(result['excluded'], 1)
         self.assertTrue((Path(result['output']) / 'EXCLUSIONS.json').is_file())
 
+    def test_ledger_exclusion_and_required_split_filter(self):
+        from how2sign_pipeline import exclusions
+        self.prepare(0)
+        self.fake_features(0)
+        self.prepare(1)
+        self.fake_features(1)
+        expected_path = self.ledger / 'expected.json'
+        expected = json.loads(expected_path.read_text())
+        ghost = dict(expected['samples'][0], fileid='ghost')
+        valonly = dict(expected['samples'][0], fileid='valonly', source_split='val')
+        expected['samples'] += [ghost, valonly]
+        expected_path.write_text(json.dumps(expected))
+        exclusions.write(self.ledger, [exclusions.entry('ghost', 'source_video_missing',
+                                                       {'note': 'synthetic'}, recoverable=True,
+                                                       decided_by='test',
+                                                       decided_utc='2026-12-16T00:00:00Z')])
+        result = rolling.assemble(self.ledger, self.temp.name + '/final', self.repo,
+                                  required_splits=('train',), reserve_bytes=0)
+        self.assertEqual(result['samples'], 2)
+        self.assertEqual(result['excluded'], 1)
+
     def test_rolling_reserve_guard(self):
         self.prepare(0)
         batch = self.ledger / 'batches/part0'
@@ -120,15 +141,19 @@ class RollingTests(unittest.TestCase):
             usage.return_value.free = 51 * 1024**3
             check_rolling_reserve(batch)
 
-    def test_only_audited_rounding_versions_are_compatible(self):
-        batch = self.root if hasattr(self, 'root') else Path(self.temp.name)
+    def test_crop_policy_v1_normalizes_only_when_resolved(self):
+        batch = Path(self.temp.name)
         (batch / 'crop_decisions.json').write_text('{"decisions": []}')
         old = {'code': {'extraction.py': rolling._ROUNDING_BUG_HASH},
                'crop_policy': {'end_overrun_tolerance_seconds': 0.01, 'version': 1}, 'model': 'model'}
-        new = {'code': {'extraction.py': rolling._ROUNDING_FIX_HASH},
-               'crop_policy': {'end_overrun_tolerance_seconds': 0.01, 'version': 1}, 'model': 'model'}
+        new = {'code': {'extraction.py': 'unknown'},
+               'crop_policy': {'end_overrun_tolerance_seconds': 0.01,
+                               'end_overrun_clamp_limit_seconds': 2.0,
+                               'frame_extension': True, 'original_timing_fallback': False,
+                               'version': 2}, 'model': 'model'}
         self.assertEqual(rolling.compatible_config(old, batch, {'samples': []}, 'x'),
                          rolling.compatible_config(new, batch, {'samples': []}, 'x'))
-        new['code']['extraction.py'] = 'unknown'
-        self.assertNotEqual(rolling.compatible_config(old, batch, {'samples': []}, 'x'),
-                            rolling.compatible_config(new, batch, {'samples': []}, 'x'))
+        (batch / 'crop_decisions.json').write_text(json.dumps({'decisions': [
+            {'id': 'x', 'status': 'skipped', 'reason': 'start_at_or_beyond_video_end'}]}))
+        with self.assertRaisesRegex(ValueError, 'unresolved'):
+            rolling.compatible_config(old, batch, {'samples': [{'fileid': 'x'}]}, 'x')

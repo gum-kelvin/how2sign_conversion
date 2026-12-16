@@ -20,6 +20,7 @@ REASONS = {
     'unknown_video_duration',
     'invalid_interval',
     'source_video_truncated',
+    'source_video_missing',
     'annotation_mismatch',
 }
 

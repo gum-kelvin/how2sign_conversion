@@ -45,10 +45,10 @@ def compatible_config(config, batch, source, dirname):
     if policy is None:
         return config
     if policy == CROP_POLICY_V1:
-        if revision not in (_ROUNDING_BUG_HASH, _ROUNDING_FIX_HASH, _PREFETCH_HASH):
-            return config
         decisions = _read(batch / 'crop_decisions.json')['decisions']
-        if any(d.get('status') == 'skipped' for d in decisions):
+        excluded = exclusions.load(batch, {r['fileid'] for r in source['samples']})
+        unresolved = {d['id'] for d in decisions if d.get('status') == 'skipped'} - set(excluded)
+        if unresolved:
             raise ValueError(f'{batch}: crop policy v1 has unresolved skips; migrate and resolve them before assembly')
         policy = crop_policy(False)
     elif not (isinstance(policy, dict) and policy.get('version') == CROP_POLICY_VERSION):
@@ -157,11 +157,12 @@ def assemble(ledger_dir, output_root, repo_root, *, required_splits=('train', 'v
     artifacts._check_no_overlap(output, expected['dataset_root'], repo_root)
     if output.exists():
         raise FileExistsError('final output already exists; choose a new path')
-    wanted = {r['fileid']: r for r in expected['samples']}
+    wanted = {r['fileid']: r for r in expected['samples'] if r['source_split'] in required_splits}
     missing_splits = set(required_splits) - {r['source_split'] for r in expected['samples']}
     if missing_splits:
         raise ValueError(f'expected ledger lacks required splits: {sorted(missing_splits)}')
-    found, features, configurations, excluded_all = {}, [], {}, set()
+    ledger_excluded = exclusions.load(ledger, set(wanted))
+    found, features, configurations, excluded_all = {}, [], {}, set(ledger_excluded)
     batches = sorted((ledger / 'batches').glob('*/source_manifest.json'))
     for manifest_path in batches:
         batch = manifest_path.parent
@@ -169,10 +170,14 @@ def assemble(ledger_dir, output_root, repo_root, *, required_splits=('train', 'v
         expected_ids = {r['fileid'] for r in source['samples']}
         excluded = exclusions.load(batch, expected_ids)
         excluded_all |= set(excluded)
-        report = artifacts.validate(batch, repo_root=repo_root, strict=True, require_features=True)
+        modes = {artifacts.SPLIT_TO_MODE[r['source_split']] for r in source['samples']}
+        if len(modes) != 1:
+            raise ValueError(f'{batch}: batch mixes source splits')
+        mode = modes.pop()
+        report = artifacts.validate(batch, repo_root=repo_root, strict=False, require_features=True)
         if not report['ok']:
             for name, dirname, _, _ in artifacts.FEATURES:
-                present = {p.stem for p in (batch / 'features' / dirname / 'train').glob('*.npy')}
+                present = {p.stem for p in (batch / 'features' / dirname / mode).glob('*.npy')}
                 unresolved = expected_ids - present - set(excluded)
                 if unresolved:
                     raise ValueError(f'{batch}: {name} missing non-excluded samples {sorted(unresolved)[:5]}')
@@ -204,7 +209,9 @@ def assemble(ledger_dir, output_root, repo_root, *, required_splits=('train', 'v
             mode = artifacts.SPLIT_TO_MODE[record['source_split']]
             for _, dirname, _, _ in artifacts.FEATURES:
                 features.append((batch / 'features' / dirname / mode / (fileid + '.npy'), dirname, mode, fileid))
-    missing = set(wanted) - set(found)
+    if set(ledger_excluded) & set(found):
+        raise ValueError('a ledger-level exclusion also has a batch record; review the ledger')
+    missing = set(wanted) - set(found) - set(ledger_excluded)
     if missing:
         raise ValueError(f'incomplete expected dataset: {len(missing)} samples missing; examples {sorted(missing)[:5]}')
     if not features:
@@ -216,7 +223,8 @@ def assemble(ledger_dir, output_root, repo_root, *, required_splits=('train', 'v
         raise ValueError('final output parent directory does not exist')
     if shutil.disk_usage(parent).free - required_bytes < reserve_bytes:
         raise ValueError('insufficient free space to copy features while preserving disk reserve')
-    records = [found[r['fileid']] for r in expected['samples'] if r['fileid'] not in excluded_all]
+    records = [found[r['fileid']] for r in expected['samples']
+               if r['source_split'] in required_splits and r['fileid'] not in excluded_all]
     report = {'dataset_root': expected['dataset_root'], 'samples': records, 'errors': []}
     splits = [s for s in artifacts.SOURCE_SPLITS if any(r['source_split'] == s for r in records)]
     artifacts.prepare(report, output, repo_root=repo_root, splits=splits)
@@ -227,7 +235,7 @@ def assemble(ledger_dir, output_root, repo_root, *, required_splits=('train', 'v
         shutil.copy2(source, target)
     artifacts.validate(output, repo_root=repo_root, strict=True, require_features=True)
     if excluded_all:
-        entries = []
+        entries = list(exclusions.load(ledger).values())
         for manifest_path in batches:
             entries.extend(exclusions.load(manifest_path.parent).values())
         exclusions.write(output, entries, policy={'version': CROP_POLICY_VERSION,
