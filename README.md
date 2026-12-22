@@ -1153,3 +1153,94 @@ any generated artifacts.
   - *Improve data coverage:* recover the 1,802 sentence-clip samples if the boundary trade-off is accepted, or state the 93.9% train subset in every result.
   - *Check feature quality:* inspect a few extracted clips against their videos to confirm the crop covers the signer.
 - **What is not proven.** None of the measures above has been tested yet. They may improve the score substantially, but they may not reach the paper numbers: How2Sign is harder, pose is missing, and only one 16 GiB GPU is available. The current run is a baseline, not a final model. Its best checkpoint, logs and configs are preserved in `/home/jupyter-gkelvin1/Ahhh/data/how2sign_evaluation/how2sign-edm-run-20261217b`.
+
+### 2026-12-22 — How2Sign audit before a second training run
+
+**Decision.** Preserve the features and the December baseline. Fix the short-input path and freeze a reproducible evaluation set before further training. The pipeline processed every available train and test archive. The checkpoint is useful for diagnosis. Its translations are too unreliable for live use.
+
+This entry updates the 21 December interpretation. The CITT snapshot covers 1 November through 4 December only. Evidence includes the December project conversation and recorded tool results, the original handoff, the rolling ledgers, all three training attempts and the PHOENIX run directories. The checks below did not change training code, data or weights.
+
+#### 1. Which samples actually reached ViPo
+
+| Split | Realigned annotations | Feature pairs | Removed below 14 | Loader records | Still at 14–15 | At least 16 |
+|---|---:|---:|---:|---:|---:|---:|
+| Train | 31,165 | 29,261 | 492 | 28,769 | 105 | 28,664 |
+| Validation (dev) | 1,741 | 1,734 | 17 | 1,717 | 7 | 1,710 |
+| Test | 2,357 | 2,348 | 46 | 2,302 | 10 | 2,292 |
+| Total | 35,263 | 33,343 | 555 | 32,788 | 122 | 32,666 |
+
+Conversion coverage was 94.56% before the architecture filter. Loader coverage was 92.98%. The final column is a diagnostic count for the current unpadded encoder. Permanently discarding more examples would bias evaluation against short utterances. These are sentence counts. Actual optimizer exposure also depends on sampling, dropped batches and rejected updates.
+
+- I compared the active NumPy records against the [How2Sign annotations](https://how2sign.github.io/) on disk, including the original validation TSV backup. I found no cross-split collision of active file IDs, source video names or VIDEO_IDs. Train and test texts matched. Eight validation targets differ only in double quotation marks. Validation crop timestamps match the historical manifest. Rebuild targets consistently from the canonical files and preserve the old scoring set for paired comparisons.
+- I read every converted array, including those later filtered. All 33,343 CLIP and 33,343 VideoMAE files matched the unfiltered IDs, had nonempty float32 matrices of width 2,048 and 1,024 respectively, contained finite values and were not entirely zero. Train and test motion window counts agreed with 16 frames, stride 8 and repeated last frame for shorter inputs. These checks establish file integrity. Signer visibility, sentence alignment and semantic content still require inspection.
+- In `data/how2sign_evaluation/rolling-pilot-20261128`, the full and test ledgers account for every expected ID. Missing files in each stream exactly matched each batch's exclusions. The 26 train and two test batch validation reports marked false contain only those expected missing files. Preserve both the raw validation result and a separate reconciliation result.
+- The [pinned source](https://huggingface.co/datasets/aipieces/How2Sign/tree/1231830fc1e8d77555a245ca22353b144e168111) lacked 139 exact train video names covering 1,813 annotations. Among available train videos, 52 crops started at or past the end, 26 exceeded the clamp limit and 13 decoded no frames. Test had eight late starts and one excessive end. October validation excluded seven. The old test parsing failure came from inferring a delimiter from sentence punctuation. Header-based parsing now reads all 2,357 rows.
+- The 56 repairs were an interim count. Comparing prior skipped IDs with current adjusted IDs gives 57 recovered train pairs (50 clamps, five original-timing fallbacks, two extensions). Across all train batches including immediate adjustments, there were 93 clamps, five fallbacks and four extensions. Of the clamps, 88 exceeded 10 ms, up to 1.938333 s. Test had seven clamps, up to 1.286667 s. Policy v2 accepts overruns through two seconds. Both tolerance branches currently clamp. Flag small rounding fixes separately from larger truncations. All four train extensions fell below the loader threshold.
+- The earlier clip inventory found **1,802 of 1,813** missing-video names and **24 of 91** other train exclusions, giving **1,826 candidate clips** and 78 unmatched train annotations. Only the 1,802 are flagged in the missing-video ledger. The other 24 come from the recorded 13 December inventory. A name match proves neither decodability nor equivalence to manually realigned timing. Keep any recovery in a separately labelled training variant and hold evaluation fixed. The seven dev and nine test exclusions do not establish that every alternate source is exhausted.
+
+#### 2. Why the three training attempts behaved differently
+
+The run folders below are under `data/how2sign_evaluation`. The four saved files for the last run (`main.py`, `edm_ddp.py`, `loader_ft.py`, `ff.py`) matched the active ViPo code byte for byte.
+
+1. `how2sign-edm-run-20261216` crashed in the temporal encoder. A convolution received length 2 with kernel size 5. The subsequent filter used 14 combined CLIP rows plus VideoMAE windows as the minimum.
+2. `how2sign-edm-run-20261217` recorded 79,819 non-finite loss warnings. The first was epoch 0, iteration 24. That follows the first invalid update at iteration 23 in the replay. Checking forward loss alone allowed an invalid gradient to reach the optimizer. Treat that attempt's checkpoint as failed.
+3. `how2sign-edm-run-20261217b` guarded the gradient norm and finished. It skipped **3,788 of 66,526 scheduled updates (5.69%)**, leaving 62,738. The discarded groups contained 60,608 example presentations across epochs. Each bad example could discard valid neighbors in the same accumulation group.
+
+**Reproduced cause.** In ViPo `modules/ff.py`, the actual path uses two unpadded kernel-5 convolutions, each followed by stride-2 pooling. Output length is `floor((L - 12) / 4)` for valid inputs. The minimum is **16**. The length tracker uses true division and the attention mask casts to integers. At 14 and 15 the computed 0.5 and 0.75 both become zero. Alone these inputs failed the final pooling operation. In a mixed batch with length 40 they masked every key, giving non-finite attention outputs and gradients. Lengths 16 and 17 passed both tests. Once sliced to zero visual tokens, those seven dev and ten test rows can receive only the prompt.
+
+I replayed the single-rank PyTorch DistributedSampler in manifest order with seed 0 and set_epoch 0 through 36. For each epoch I dropped the final incomplete batch and marked accumulation groups containing any of the 48 length-14 or 57 length-15 train rows. The logged zero-based iteration is `4 * (sample_position // 16) + 3`. Predicted and observed warning sets matched exactly, with zero false positives or misses. Thresholds 15 and 17 predicted 1,755 and 5,349 warnings respectively. This explains the skipped updates. Their contribution to the BLEU deficit still requires a controlled rerun.
+
+#### 3. What the saved model learned
+
+The successful attempt used mT0-large, LoRA rank 16 on q/v, bf16, checkpointing, batch 4, accumulation 4, two data workers, two contrastive warmup epochs and 35 joint epochs. Runtime overrides differ from the saved YAML. The optimizer in code is AdamW with weight decay 0.01 despite the Adam and 0.0001 config entries. The initial learning rate of 0.0002 fell to 0.00004 after joint epoch 15 and 0.000008 after 31. Validation ran every joint epoch despite interval 3. The best checkpoint was overall epoch 27 (joint epoch 25). The log confirms a reload before test.
+
+| Split | BLEU-1 | BLEU-2 | BLEU-3 | BLEU-4 | ROUGE-L F1 |
+|---|---:|---:|---:|---:|---:|
+| Best dev | 9.7184 | 3.5987 | 1.6766 | 0.8599 | 0.1081 |
+| Test | 9.8685 | 3.5829 | 1.6290 | 0.8323 | 0.1066 |
+
+The model uses an instruction-only prompt. It lowercases both decoded sides before SacreBLEU 13a and averages stemmed ROUGE-L F1 on a 0–1 scale. Beam width was five. Only the first five examples per evaluation survive in `preds.txt`. Some repeat unrelated phrases. The score is log-confirmed. Exact independent rescoring requires regenerating all hypotheses.
+
+**New checkpoint check.** I loaded all 896 state entries strictly, verified 144 nonzero LoRA B matrices and ran teacher-forced evaluation without gradients. I excluded lengths below 16 for this diagnostic only. I used all eligible dev examples and the first 1,024 shuffled train indices (Python random seed 42, four ineligible). I sorted by combined length, grouped by six and rotated the visual inputs and masks by three while holding the target fixed. Lower token-weighted cross-entropy is better.
+
+| Sample | Target tokens | Matched video | Mismatched video | Sentences favoring correct video |
+|---|---:|---:|---:|---:|
+| 1,710 dev | 45,078 | 2.9489 | 3.0352 | 1,318 (77.1%) |
+| 1,020 train | 27,264 | 2.6155 | 2.7189 | 869 (85.2%) |
+
+The videos help prediction, but the average dev gain is only 0.0863 nats per token. Teacher forcing supplies previous correct words. Free generation can still drift. The larger check shows a train–dev gap. Neither the old one-batch comparison nor these numbers isolate underfitting, overfitting or an optimal training duration. Learning rate, model size, pose and longer warmup remain hypotheses.
+
+#### 4. What to compare against
+
+| Local run | Model and supervision | Dev BLEU-4 | Test BLEU-4 | Test ROUGE-L |
+|---|---|---:|---:|---:|
+| PHOENIX p14t_v3 | mT0-large, no CTC | 12.6145 | 13.9313 | 0.3424 |
+| PHOENIX p14t_v5 | mT0-XL, no CTC | 17.1530 | 17.9626 | 0.3873 |
+| PHOENIX p14t_ctc | mT0-XL, gloss CTC, rank 16 | 21.8431 | 22.2424 | 0.4489 |
+| PHOENIX p14t_lora_r32 | mT0-XL, gloss CTC, expanded adapters | 20.4268 | 21.5119 | 0.4323 |
+| How2Sign 17b | mT0-large, no CTC | 0.8599 | 0.8323 | 0.1066 |
+
+These are historical results from `ViPo-SLT/work_dir/*/log.txt` and the December baseline. The [PHOENIX report](https://github.com/gum-kelvin/serverViPo-SLT/blob/8a7945c/docs/phoenixTrainingReport) explains why earlier target-leaking results must be discarded. Even v3 had batch 8 and 100 warmup epochs, and its saved training script lacks the final best-checkpoint reload. The best PHOENIX system used gloss labels unavailable here. All local rows above have pose disabled. Increasing adapter capacity did not improve that PHOENIX comparison.
+
+[ViPo-MLLM tables 1–4](https://arxiv.org/pdf/2607.03657) report 27.10 on PHOENIX with pose and 25.64 for RGB with contrastive learning. For ASL to English, [YouTube-ASL table 3 and section 5](https://arxiv.org/pdf/2306.15162) discuss 0.86 from scratch, the earlier 8.03 How2Sign result and 12.39 with additional signed-video pretraining. These are contextual references with differing inputs and scoring protocols. [The sentence-context study](https://aclanthology.org/2024.emnlp-main.360/) also documents limits of isolated clips. Use a matched internal comparison and a separate How2Sign benchmark. No evidence supports promising 22 BLEU on this dataset.
+
+#### 5. Priorities for the next experiment
+
+1. **Restore reproducibility.** At review time the converter was at `c70533d`. Local ViPo tracks upstream `eae18f0`, five commits unique locally and nine unique to [serverViPo-SLT](https://github.com/gum-kelvin/serverViPo-SLT/tree/8a7945c). Start from a clean branch of the latter. Port and test the missing guards in `main.py` and `models/edm_ddp.py`. Preserve the original checkout. The installation marker still points to October while the active preprocessing link points to December. The combined root's source manifest, exclusions and validation report describe train only. Create one versioned three-split inventory binding original and effective crop times, split, IDs, text, feature hashes, decisions, architecture filters and resolved runtime config. Never overwrite the old split.
+2. **Fix the boundary before tuning.** Compute integer output lengths at each layer. Reject zero valid keys before attention. For genuinely short clips, compare a documented repeat-edge padding policy against a separate ≥16 control. Pad within a modality before fusion. Revisit implausibly short crops separately. Test lengths 1–20 alone and beside long clips, forward and backward, plus a resumed update. Require at least one real visual input, finite outputs and gradients and zero unexplained skipped steps. Save IDs and stop on recurrence. Avoid masking a fault with replacement zeros.
+3. **Check the inputs.** Inspect all five timing fallbacks and high-risk clamps, plus a stratified sample of ordinary videos. One fallback moved from 42.15–45.69 s to 29.00–31.90 s. The longest input, `1IHiA_6XXrI_12-5-rgb_front`, has 7,357 CLIP rows and 918 windows for 11 words across 122.62 s. Effective frame rates differ substantially. Test timestamp-based resampling and length bucketing before any truncation. In `preprocess/SP_FT/mae_extract_feature.py`, `outputs[:, 0]` selects the first contextualized patch. [VideoMAE 4.55.0](https://github.com/huggingface/transformers/blob/v4.55.0/src/transformers/models/videomae/modeling_videomae.py) has no dedicated CLS token there. Compare pooled patches on a small matched subset first. A different representation needs a new cache version. Never mix versions.
+4. **Measure one change at a time.** Keep the same model, splits and budget for a corrected control. Log unscaled text loss separately from contrastive loss, gradient norms, update counts, learning rate, memory and throughput. Mask text padding in contrastive pooling. Four sentences provide three negatives each even with accumulation. Compare translation loss alone with masked contrastive training. Verify the mT5 checkpoint against its native model class, address tokenizer length warnings and enforce the intended validation interval. Save optimizer, scheduler, epoch and random state for recovery. The current best file holds weights only.
+5. **Make evaluation decisive.** Select on dev. Save all IDs, untouched references, predictions, metric signature, length ratios and repetition counts. Compare matched, zeroed and deranged video under free generation. Use paired confidence intervals by source video and repeat promising runs across seeds. Compare against the old checkpoint on the same eligible IDs. Evaluate test once per locked protocol. Only then try longer warmup, XL or domain pretraining. Keep future live latency testing separate.
+
+#### 6. Operations and evidence
+
+- All 83 train certificates record verification before cleanup. A fresh Drive listing matched every ZIP name and byte count (293,808,596,813 bytes total). This check did not re-download the archives. All 83 local ZIPs are absent. One unmatched video and two earlier pilot files remain in the train raw tree. The eight test ZIPs remain local. Approximately 265 GiB were free against the 50 GiB reserve. Confirm restorability of features, manifests, configs and the best checkpoint separately.
+- DNS outages, a reboot, session loss and an HTTP/2 transfer error interrupted progress. The runner log contains 15 name-resolution failures and one curl 92. The supervisor and backup polling sessions remain active from the tools directory. No training was active at audit close. Use a restartable service, independent heartbeat, tested notification delivery and a dedicated Drive client before unattended work.
+- Converter tests with the project environment and a clean server checkout at `8a7945c` ran 118 tests with 113 passes, one skip, three failures and one error. All four problems concern installer assumptions about an unpatched tree. All 11 installer tests passed against the pre-integration `b3f9d9a` checkout. Pin separate fixtures for fresh installation and already-integrated code. Running against the dirty local checkout instead produced nine clone errors. Set `VIPOSLT_REPO` explicitly and include PyAV.
+- SHA-256 of `how2sign-edm-run-20261217b/best_model.pt` is `daa4e9878c8d16b6f402093b303e657b60de47684c3b3c4b169f7bc9e6351200`. Loader manifest SHA-256 values for this baseline follow.
+
+| Manifest | SHA-256 |
+|---|---|
+| train_info_ml.npy | `4d189fc4fbdf5bf864cda0e6c029572556dfea5fe7a7391da9edfcb0ea755b71` |
+| dev_info_ml.npy | `f1ac75aa671bcc4602bbdadc94582133f554ac994035895727df5fba6c70d9fd` |
+| test_info_ml.npy | `fe407dd69aed41dae97ff577aec15cb0707bdc6bcdffce0934d6539c827f22ce` |
