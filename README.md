@@ -1244,3 +1244,11 @@ These are historical results from `ViPo-SLT/work_dir/*/log.txt` and the December
 | train_info_ml.npy | `4d189fc4fbdf5bf864cda0e6c029572556dfea5fe7a7391da9edfcb0ea755b71` |
 | dev_info_ml.npy | `f1ac75aa671bcc4602bbdadc94582133f554ac994035895727df5fba6c70d9fd` |
 | test_info_ml.npy | `fe407dd69aed41dae97ff577aec15cb0707bdc6bcdffce0934d6539c827f22ce` |
+
+### 2026-12-23 | Freeze the 17b comparison set
+
+The active development checkout is now the clean serverViPo-SLT branch based on 8a7945c. The December safeguards and temporal repairs are separate commits 33d46fa and bd1fdd8. The old ViPo-SLT directory remains available for historical comparison.
+
+Run `python scripts/freeze_december.py ../data` from this repository with the ViPo Python 3.12 environment to reconstruct the inventory on a fresh server. It intentionally refuses to replace an existing freeze. It requires the original trusted NumPy manifests, rolling ledgers, canonical TSVs, feature arrays and run folder. It verifies the known manifest and checkpoint hashes, matches the split membership, records timing decisions and exclusions, checks every feature matrix and hashes its contents. The seven historical dev exclusions have only a group reason. Eight dev quotation differences retain both texts.
+
+The local result is `data/how2sign_evaluation/inventory-v1/inventory.json`, SHA-256 `ecb86b6ae5fe68101e84e74de48b2f7489d76856c062180b8c6acaf6f1d86390`. It holds all 35,263 decisions including 28,769 active train, 1,717 dev and 2,302 test rows. Of these, 105, 7 and 10 require one or two additional spatial rows respectively. We will keep the same 32,788 loader IDs to isolate the numerical correction. No source array was rewritten. The entire previous run was copied into `inventory-v1/17b` on the same disk and the checkpoint digest again matched `daa4e9878c8d16b6f402093b303e657b60de47684c3b3c4b169f7bc9e6351200`. This preserves a separate local copy. Off-site verification is still pending. No data or weights go into Git.
