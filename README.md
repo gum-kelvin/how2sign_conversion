@@ -1252,3 +1252,14 @@ The active development checkout is now the clean serverViPo-SLT branch based on 
 Run `python scripts/freeze_december.py ../data` from this repository with the ViPo Python 3.12 environment to reconstruct the inventory on a fresh server. It intentionally refuses to replace an existing freeze. It requires the original trusted NumPy manifests, rolling ledgers, canonical TSVs, feature arrays and run folder. It verifies the known manifest and checkpoint hashes, matches the split membership, records timing decisions and exclusions, checks every feature matrix and hashes its contents. The seven historical dev exclusions have only a group reason. Eight dev quotation differences retain both texts.
 
 The local result is `data/how2sign_evaluation/inventory-v1/inventory.json`, SHA-256 `ecb86b6ae5fe68101e84e74de48b2f7489d76856c062180b8c6acaf6f1d86390`. It holds all 35,263 decisions including 28,769 active train, 1,717 dev and 2,302 test rows. Of these, 105, 7 and 10 require one or two additional spatial rows respectively. We will keep the same 32,788 loader IDs to isolate the numerical correction. No source array was rewritten. The entire previous run was copied into `inventory-v1/17b` on the same disk and the checkpoint digest again matched `daa4e9878c8d16b6f402093b303e657b60de47684c3b3c4b169f7bc9e6351200`. This preserves a separate local copy. Off-site verification is still pending. No data or weights go into Git.
+
+### 2026-12-23 | Reproducible installer tests
+
+The four historical installer failures reproduced against the reconciled checkout. The patch tests assumed a pre-integration repository. They now check out the known clean base b3f9d9a in temporary clones, and an additional test verifies link-only installation and complete revert on the current branch without changing its source. Use a full clone with that commit available. Never apply the legacy source patch over the reconciled branch.
+
+```sh
+cd ~/Ahhh/how2sign_conversion
+VIPOSLT_REPO="$PWD/../serverViPo-SLT" PYTHONPATH="$HOME/.local/lib/python3.12/site-packages" ../ViPo-SLT/vipo/bin/python -B -m unittest discover -s tests
+```
+
+119 tests ran. 118 passed and the missing-dependencies case skipped in the installed NumPy environment. No production data was modified by the installer tests.

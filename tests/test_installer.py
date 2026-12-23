@@ -24,6 +24,8 @@ ENV_REPO = os.environ.get('VIPOSLT_REPO') or str(Path(__file__).resolve().parent
 GIT = shutil.which('git')
 HAVE_REPO = GIT is not None and (Path(ENV_REPO) / 'main.py').is_file()
 
+# Lifecycle tests need a pristine tree from before the bridge landed.
+BEFORE_BRIDGE = 'b3f9d9a6ce5246803027521ee818b48aea75f831'
 PATCH_FILES = {'main.py', 'test.py', 'ablation_visual.py', 'dataset/loader_ft.py', 'models/edm_ddp.py'}
 ARTIFACTS = ('configs/How2Sign.yaml', 'configs/how2sign_edm.yaml', 'preprocess/How2Sign')
 
@@ -46,6 +48,10 @@ class InstallerTests(unittest.TestCase):
         self.repo = self.root / 'repo'
         subprocess.run([GIT, 'clone', '--quiet', '--no-hardlinks', ENV_REPO, str(self.repo)],
                        check=True, capture_output=True)
+        self.head = subprocess.check_output([GIT, '-C', str(self.repo), 'rev-parse', 'HEAD'],
+                                            text=True).strip()
+        subprocess.run([GIT, '-C', str(self.repo), 'checkout', '--quiet', '--detach', BEFORE_BRIDGE],
+                       check=True)
         self.out = self.root / 'out'
         build_synthetic_output(self.out, per_split=2)
 
@@ -83,6 +89,20 @@ class InstallerTests(unittest.TestCase):
         self.assertFalse(self.marker_path().exists())
         for relative in ARTIFACTS:
             self.assertFalse((self.repo / relative).exists(), relative)
+
+    def test_current_checkout_link_only_retains_all_source(self):
+        # Test the integrated checkout independently. Never reapply the old source patch.
+        subprocess.run([GIT, '-C', str(self.repo), 'checkout', '--quiet', '--detach', self.head],
+                       check=True)
+        self.run_install('--output-root', str(self.out), '--link')
+        self.assertFalse(self.diff_files())
+        for item in ARTIFACTS:
+            self.assertTrue((self.repo / item).is_symlink())
+            self.assertTrue((self.repo / item).samefile(self.out / item))
+        self.run_install('--revert')
+        self.assertEqual(self.status(), '')
+        for item in ARTIFACTS:
+            self.assertFalse((self.repo / item).is_symlink())
 
     def test_dry_run_makes_no_changes(self):
         result = self.run_install('--output-root', str(self.out), '--apply-patch', '--link', '--dry-run')
