@@ -1347,3 +1347,37 @@ VIPOSLT_REPO="$PWD/../serverViPo-SLT" PYTHONPATH="$HOME/.local/lib/python3.12/si
 **Remaining issue.** Distinct predictions rose from 378 to 1,578, yet repetition within predictions rose from 525 to 778 (30.58% to 45.31%). The 24-output sample suggested only 33.33% repetition. B2 produced 72,577 whitespace-separated words against 30,386 reference words. Before extending training, compare the current beam settings with a repetition constraint on the same dev examples using frozen weights. Check BLEU, ROUGE-L, output length, repetition and examples with legitimate repeated phrases. This comparison has not started.
 
 **Evidence.** See data/how2sign_evaluation/B2-20261223/events.jsonl, dev-001.json, dev-003.json, dev-005.json and best_translation.json. CPU inspection of best_translation.pt confirmed epoch 55, update 98,890 and finite values across all 336 saved model tensors and 987 optimizer tensors. SHA-256 is `e08ecdb3f23c5f56a4f7885be78ce27d5145060d0b7ca205e460316bbc45a52e`. Retain the pinned XL base alongside the learned checkpoint.
+
+### 2026-12-24 | Diagnose repetition before extending B2
+
+**Why training stopped.** The configured review limit was 50 alignment epochs followed by five translation epochs. The trainer reached that limit and emitted complete. There was no numerical failure or quality-triggered stop at the end. Dev BLEU-4 increased from 0.9580 to 1.3735 to 1.5060, while repetitive outputs rose from 727 to 736 to 778. The last checkpoint merits investigation before spending another training block.
+
+**What counts as repetition.** Count an output when the same sequence of four whitespace-separated words occurs at least three times in it. On the same 1,717 validation IDs, one human reference and 778 B2 outputs met the criterion. The flagged group contributed 40,528 of the total 42,191 excess words (96.1%). This measures concentration of excess length. It does not mean every extra word is a duplicate.
+
+| Reference length | Flagged B1 joint 5 | Flagged B2 joint 5 | Total examples |
+| --- | ---: | ---: | ---: |
+| 1–10 words | 47 | 83 | 537 |
+| 11–20 words | 134 | 254 | 617 |
+| 21 or more words | 344 | 441 | 563 |
+
+**Padding checks.** Padding fills empty positions to batch clips of different lengths. The seven dev clips extended to the temporal minimum had zero flagged outputs. Of 866 examples as long as or longer than their validation partner (including the final singleton), 520 repeated. Of 851 shorter examples, 258 repeated. Length is a confounder. Repetition can occur without a padded video tail. B2 already masks pooling and encoder attention and excludes text padding from the loss. The earlier unmasked text mean alone cannot explain the remaining behavior.
+
+**Remaining training risk.** In serverViPo-SLT/modules/ff.py, temporal convolutions apply BatchNorm1d before the attention mask. Replaying the epoch 55 batch plan and convolution length formulas put 15.61% and 16.21% of the two normalization layers' time slots beyond the valid sequences. The [BatchNorm1d documentation](https://docs.pytorch.org/docs/2.12/generated/torch.nn.BatchNorm1d.html) describes how training statistics include time positions. These counts establish exposure, not causation. Test masked normalization in a separate controlled training comparison if needed. Retain B2's saved running statistics.
+
+**Gloss decision.** The active ViPo CTC branch expects ordered sign labels. The current How2Sign manifests provide English translations without verified gloss sequences. [CTC](https://docs.pytorch.org/docs/2.12/generated/torch.nn.CTCLoss.html) can learn alignments with suitable targets. It does not impose a stopping rule on the English decoder. Keep gloss supervision as a separate experiment. PHOENIX runs also differed in warmup and fusion.
+
+### 2026-12-24 | Frozen-checkpoint decoding diagnostic
+
+**Scope.** Used best_translation.pt at update 98,890 in evaluation mode. No optimization, checkpoint edits, test decoding or changes to the training defaults. Selected 24 complete dev pairs using Python Random(42).sample(range(0, 1716, 2), 24), keeping the original batch partners. The unpaired last dev item was ineligible. The 48 references have 1,021 words. Five beams, deterministic search and the 128-token cap stayed fixed. The two alternatives each change one [generation parameter](https://huggingface.co/docs/transformers/en/main_classes/text_generation).
+
+| Decoder on the same 48 dev items | Flagged | No end token | Words | BLEU-4 | ROUGE-L F1 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Reloaded original settings | 27 | 25 | 2,460 | 1.4106 | 0.1252 |
+| Lower length_penalty from 1.0 to 0.6 | 26 | 21 | 2,229 | 1.5350 | 0.1285 |
+| Set no_repeat_ngram_size to 4 | 0 | 0 | 1,147 | 4.0565 | 0.1837 |
+
+**Interpretation.** All 25 original outputs missing the end token reached the cap and met the repetition criterion. The result supports a generation loop, without establishing what originally taught the model to repeat. No output was empty. The four-token rule mechanically prevents many loops detected by the four-word metric. It can also prevent natural repetition. In the full set 196 of 1,717 lowercased human references contain at least one repeated four-token sequence under the XL tokenizer. This differs from the three-occurrence word metric. The sampled guitar tablature example still generated clothing-related content under the rule. A cleaner sentence can still be wrong.
+
+**Reproducibility and next decision.** The diagnostic called generate directly under inference_mode, with visual embeddings computed once per pair. Its control exactly reproduced 30/48 saved translations. The archived subset had 29 flagged outputs and 2,575 words. A second reload ran the original model forward under no_grad twice for the first four discrepant pairs. Both passes reproduced all eight archived sentences, including the four that differed in the direct-generation path. The exact source of path sensitivity remains open. The checkpoint SHA-256 still matched the recorded hash afterward. Keep the full-dev result at 1.5060. Before extending training, replay the original validation path with a control and isolated four-token versus more permissive repetition rules on all 1,717 dev examples. Check legitimate repeats, premature endings and meaning alongside the scores. Keep the original decoder available.
+
+**Artifacts.** Private data/how2sign_evaluation/B2-decode-20261224 contains compare.py, predictions.json, summary.json, replay.py, replay.json, inspect_results.py, audit.py, audit.json, padding.py, padding.json and logs. The scripts use the serverViPo-SLT working directory, the ViPo virtual environment, offline caches and the frozen B2 checkpoint.
