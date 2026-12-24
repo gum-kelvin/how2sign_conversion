@@ -1329,3 +1329,21 @@ VIPOSLT_REPO="$PWD/../serverViPo-SLT" PYTHONPATH="$HOME/.local/lib/python3.12/si
 **Verification.** The first migration check used a tensor comparison on the scheduler's string mode and raised TypeError before replacing any active file. A type-aware comparison then verified exact equality of both checkpoints after changing only the warmup field in their run identities, including weights, optimizer, scheduler, random states and position. The one-time script and events are in B2-20261223/extend_warmup.py and events.jsonl. No changes to model, dataset or optimizer settings. The service was relaunched at 17:19:59 EAT.
 
 **Resume confirmed.** The service restored epoch 2 at offset 868 and reached update 2,700 at 17:20:39 EAT with all eight loader workers active and zero skipped updates. Monitor from serverViPo-SLT using `bash scripts/b2.sh status`.
+
+### 2026-12-24 | B2 completed at 00:26:42 EAT
+
+**Outcome.** The planned 50 warmup and five joint epochs completed with 98,890 updates, zero reported skips and no failed updates. Peak allocated GPU memory was 13.91 GiB. Training stopped for review as scheduled. No test decoding took place. All three full validations used the same 1,717 IDs and scored references in the same order as B1.
+
+| Joint epoch | Train CE | Matched dev CE on 96 | Wrong minus matched CE | Full dev BLEU-4 | Repetitive outputs |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 1 | 2.9722 | 2.8943 | 0.1874 | 0.9580 | 727 |
+| 2 | 2.8291 | 2.8406 | 0.2667 | — | — |
+| 3 | 2.7422 | 2.7843 | 0.3334 | 1.3735 | 736 |
+| 4 | 2.6718 | 2.7365 | 0.3802 | — | — |
+| 5 | 2.6051 | 2.7136 | 0.4314 | 1.5060 | 778 |
+
+**Interpretation.** The final checkpoint gave the best measured dev BLEU-4, up from 0.7125 at B1 joint epoch 5 and 0.8599 at 17b's best. ROUGE-L F1 reached 0.1484. Similar-length four-way retrieval averaged 79.10%. The correct video helped more on the fixed probe. The configuration changed several factors together, so the individual effect of 50 warmup epochs is unresolved.
+
+**Remaining issue.** Distinct predictions rose from 378 to 1,578, yet repetition within predictions rose from 525 to 778 (30.58% to 45.31%). The 24-output sample suggested only 33.33% repetition. B2 produced 72,577 whitespace-separated words against 30,386 reference words. Before extending training, compare the current beam settings with a repetition constraint on the same dev examples using frozen weights. Check BLEU, ROUGE-L, output length, repetition and examples with legitimate repeated phrases. This comparison has not started.
+
+**Evidence.** See data/how2sign_evaluation/B2-20261223/events.jsonl, dev-001.json, dev-003.json, dev-005.json and best_translation.json. CPU inspection of best_translation.pt confirmed epoch 55, update 98,890 and finite values across all 336 saved model tensors and 987 optimizer tensors. SHA-256 is `e08ecdb3f23c5f56a4f7885be78ce27d5145060d0b7ca205e460316bbc45a52e`. Retain the pinned XL base alongside the learned checkpoint.
