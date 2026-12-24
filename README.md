@@ -1427,3 +1427,21 @@ VIPOSLT_REPO="$PWD/../serverViPo-SLT" PYTHONPATH="$HOME/.local/lib/python3.12/si
 **Launch.** The h2s-b2-next user service started at 19:40:52 EAT. It began constrained validation at 19:41:07 EAT. On completion it starts joint epoch 6 automatically. The first ten IDs and scored references matched the archive and the fingers prediction matched the previous constrained probe. Monitor with `cd ~/Ahhh/serverViPo-SLT` and `bash scripts/b2_next.sh status`. Follow data/how2sign_evaluation/B2-next-20261224/events.jsonl and iterations.md. Service output is in the adjacent .log. The original training script still describes the completed run. Use the new launcher for this continuation.
 
 **Reviews and restart.** The original decoder controls scheduling and best checkpoint selection. At joint 7 pause if both dev BLEU-4 scores fail to improve over their respective joint 5 scores and matched CE is at least 2.713614. Retain the original non-finite, disk, collapsed-output and nonpositive visual-gain checks. Save milestones separately at 7 and 10. Stop at 10 for review. Request a safe pause with `bash scripts/b2_next.sh pause`. Clear PAUSE after review and use `bash scripts/b2_next.sh resume`. Persist partial dev results every 50 examples after the first two and ten. A reboot or shutdown of the user manager can still interrupt the run.
+
+### 2026-12-24 | Full joint 5 decoding comparison completed at 20:01:58 EAT
+
+All 1,717 dev IDs and scored references matched. The same frozen B2 checkpoint was used for the archived five-beam control and the new four-token blocking run. No test examples were scored. Outputs changed for 1,049 examples.
+
+| Metric | Original | Four-token block |
+| --- | ---: | ---: |
+| BLEU-4 | 1.5060 | 3.7998 |
+| ROUGE-L F1 | 0.1484 | 0.1936 |
+| Repeated four-word phrases occurring at least three times, flagged outputs | 778 | 0 |
+| Words generated against 30,386 reference words | 72,577 | 34,588 |
+| Distinct sentences | 1,578 | 1,631 |
+| Empty outputs | 0 | 0 |
+| Missing end token | Unrecorded | 2 |
+
+The 2.2938-point BLEU-4 improvement comes from changing generation alone. Re-scoring with SacreBLEU 13a gave 226 clipped matching four-grams out of 74,095 candidates versus 252 out of 32,793 with blocking. The brevity penalty was 1.0 for both. Removing excess text explains much of the gain, with a smaller increase in actual matches. The rule directly prevents many measured loops. It does not guarantee meaning. In the fingers example the output ended but still replaced relaxing the fingers with pulling something out of a hand.
+
+Continue joint training under the unchanged objective. The first retained updates of joint 6 were logged and update 99,000 reached the matched-video probe. At joint 7 compare each decoder with its own joint 5 baseline. Preserve the original score for model selection. Sources are B2-20261223/dev-005.json and B2-next-20261224/{comparison-005.json,dev-005-block4.json,events.jsonl} under data/how2sign_evaluation.
